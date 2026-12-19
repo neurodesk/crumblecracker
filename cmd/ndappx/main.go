@@ -12,7 +12,7 @@ import (
 	"github.com/tinyrange/crumblecracker/internal/desktopapp"
 )
 
-const defaultNeurodesktopImage = "ghcr.io/tinyrange/neurodesktop-glass:latest-estargz"
+const defaultNeurodesktopImage = "ghcr.io/neurodesk/neurodesktop:latest"
 const defaultCVMFSCacheLimit = int64(5 << 30)
 
 const neurodeskGPUDesktopSetup = `
@@ -34,10 +34,10 @@ fi
 [ -c /dev/dri/renderD128 ] || exit 44
 chgrp render /dev/dri/renderD128 || exit 45
 chmod g+rw /dev/dri/renderD128 || exit 46
-# The image's container-runtime wrapper owns the exact-version allowlist and
-# starts this service only when an allowlisted container is launched. Keep the
-# desktop checkbox as the master switch without injecting VirGL into every
-# nested container.
+# Stop any stale VirGL bridge and clear legacy client socket/env overrides
+# before neurodesktop-glass.service starts. Standard Neurodesktop images start
+# neurodesktop-virgl.service via Wants=/After= on neurodesktop-glass.service;
+# legacy derived images start it on demand for allowlisted containers.
 systemctl stop neurodesktop-virgl.service 2>/dev/null || true
 rm -f /tmp/.virgl_test /tmp/.neurodesktop-virgl || exit 47
 systemctl unset-environment \

@@ -210,25 +210,31 @@ normal shutdown; headless startup preserves inherited pipes instead of attaching
 the parent console. An orphan cleanup failure exits nonzero. Forced termination
 or host failure cannot guarantee guest-graceful persistence.
 
-## Standard Neurodesktop image (experimental)
+## Standard Neurodesktop image
 
-Images built from Neurodesktop's Glass-enabled sources can be used directly,
-without the derived `neurodesktop-glass` image. Supply the explicit candidate
-image reference when launching NeurodeskAppX. The existing default image is
-retained until native candidate acceptance is complete.
+NeurodeskAppX defaults to the standard multi-arch Neurodesktop image
+(`ghcr.io/neurodesk/neurodesktop:latest`), which ships both the Glass desktop
+services and the VirGL bridge for nested OpenGL applications without requiring a
+separate derived `neurodesktop-glass` image. Explicit candidate image references
+can still be supplied when launching NeurodeskAppX.
 
 NeurodeskAppX sets `NEURODESKTOP_RUNTIME=glass` in both GUI and headless modes.
 Headless requests that explicitly select another runtime are rejected. GUI and
 VNC sessions boot the transient headless target and explicitly start
-`neurodesktop-glass.service` after guest setup; headless API sessions still defer
-that service until the Glass request. Container/HPC startup is not selected.
+`neurodesktop-glass.service` after guest setup (which starts
+`neurodesktop-virgl.service` when virtio-gpu VirGL is negotiated); headless API
+sessions still defer that service until the Glass request. Container/HPC startup
+is not selected.
 
-Use software rendering: upstream's initial Glass integration does not include
-the derived image's experimental GPU container support. Do not enable GPU
-acceleration for a plain-image acceptance run. Validate a locally built candidate
-with isolated cache, storage and home: boot, desktop frames, clipboard/resize,
-authenticated Jupyter, scientific commands, and shutdown/restart persistence.
-Unit tests do not establish native VM or display acceptance.
+When GPU acceleration is enabled, nested Apptainer/Singularity invocations in
+Glass mode use `/opt/neurodesktop/glass/bin` to connect to
+`neurodesktop-virgl.service` over `/tmp/.virgl_test` (with per-command software
+opt-out via `NEURODESKTOP_DISABLE_VIRGL=1`). Software-only boots skip
+`neurodesktop-virgl.service` cleanly via `ExecCondition`. Validate a locally
+built candidate with isolated cache, storage and home: boot, desktop frames,
+clipboard/resize, authenticated Jupyter, scientific commands, and
+shutdown/restart persistence. Unit tests do not establish native VM or display
+acceptance.
 
 ## Image and application releases
 
