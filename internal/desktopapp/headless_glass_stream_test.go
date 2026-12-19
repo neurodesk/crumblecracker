@@ -372,3 +372,83 @@ func TestHeadlessGlassStreamProtocolAndLifecycle(t *testing.T) {
 		t.Fatalf("shutdown with active glass stream failed: %v", err)
 	}
 }
+
+func TestHeadlessGlassStreamClearsHTTPServerDeadlines(t *testing.T) {
+	session := newFakeDisplaySession(4, 2)
+	cfg, err := normalizeConfig(Config{
+		ProductName:       "Test",
+		Kind:              "ndappx",
+		DefaultVMName:     "test-vm",
+		DefaultImage:      "example/neurodesktop:latest",
+		DefaultMemoryMB:   1024,
+		DefaultCPUs:       1,
+		DefaultUser:       "jovyan",
+		GuestStorageMount: "/vmsh-neurodesktop-storage",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	host := ln.Addr().String()
+	token := "deadline-test-token"
+	driver := &headlessFakeStreamer{
+		headlessFake: &headlessFake{closeGlass: make(chan struct{}, 1), focusedGlass: make(chan struct{}, 1)},
+		session:      session,
+	}
+	srv := newHeadlessServer(cfg, t.TempDir(), host, token, driver)
+	srv.vms["vm_deadline"] = &headlessVM{
+		ID:            "vm_deadline",
+		Name:          "test-vm",
+		ImageID:       "img_test",
+		State:         "running",
+		ownsResources: true,
+	}
+	// Match runHeadless's http.Server deadlines (scaled down) to prove Hijack clears them.
+	httpSrv := &http.Server{
+		Handler:      srv,
+		ReadTimeout:  60 * time.Millisecond,
+		WriteTimeout: 60 * time.Millisecond,
+	}
+	go func() { _ = httpSrv.Serve(ln) }()
+	t.Cleanup(func() { _ = httpSrv.Close() })
+
+	conn, reader, status := dialGlassStream(t, host, token, "vm_deadline")
+	defer conn.Close()
+	if !strings.Contains(status, "101 Switching Protocols") {
+		t.Fatalf("expected 101 Switching Protocols, got %q", status)
+	}
+
+	// Drain initial framebuffer, cursor, and clipboard packets.
+	for range 3 {
+		if _, _, err := readGlassPacket(reader); err != nil {
+			t.Fatalf("initial packet read failed: %v", err)
+		}
+	}
+
+	// Wait longer than ReadTimeout/WriteTimeout and verify the stream stays alive.
+	time.Sleep(150 * time.Millisecond)
+
+	if err := writeGlassPacket(conn, glassMsgKey, []byte{31, 0, 1}); err != nil {
+		t.Fatalf("write after ReadTimeout failed: %v", err)
+	}
+	select {
+	case <-session.inputSignal:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream closed after http.Server ReadTimeout instead of clearing deadlines")
+	}
+
+	session.mu.Lock()
+	session.generation = 2
+	session.pixels[0] = 99
+	session.mu.Unlock()
+	session.changed <- struct{}{}
+
+	msgType, _, err := readGlassPacket(reader)
+	if err != nil || msgType != glassMsgFramebufferUpdate {
+		t.Fatalf("expected incremental framebuffer after WriteTimeout, got type=%d err=%v", msgType, err)
+	}
+}

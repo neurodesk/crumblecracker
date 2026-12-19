@@ -117,9 +117,9 @@ func (s *headlessServer) handleGlassStream(w http.ResponseWriter, r *http.Reques
 		headlessHTTPError(w, 404, "not_found", "VM not found")
 		return
 	}
-	if vm.State != "running" {
+	if vm.State != "running" || vm.Active != nil {
 		s.mu.Unlock()
-		headlessHTTPError(w, 409, "invalid_state", "VM is not running")
+		headlessHTTPError(w, 409, "invalid_state", "VM is not ready for a Glass stream")
 		return
 	}
 	if vm.Glass != nil && (vm.Glass.State == "starting" || vm.Glass.State == "open") {
@@ -182,6 +182,10 @@ func (s *headlessServer) handleGlassStream(w http.ResponseWriter, r *http.Reques
 		release(err)
 		return
 	}
+	// Clear http.Server ReadTimeout/WriteTimeout deadlines inherited across Hijack
+	// so long-lived Glass streams do not time out after ReadTimeout (or immediately
+	// if StartGlassSession took longer than ReadTimeout).
+	_ = conn.SetDeadline(time.Time{})
 
 	defer func() {
 		_ = conn.Close()
