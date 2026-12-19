@@ -130,6 +130,10 @@ func (s *headlessServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.read(w, r, route)
 		return
 	}
+	if route == "glass_stream" {
+		s.handleGlassStream(w, r)
+		return
+	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		headlessHTTPError(w, 415, "unsupported_media_type", "Use application/json")
@@ -245,6 +249,9 @@ func headlessRoute(p string) (string, string) {
 			return parts[3], "GET"
 		}
 	}
+	if len(parts) == 5 && parts[0] == "v1" && parts[1] == "vms" && parts[2] != "" && parts[3] == "glass" && parts[4] == "stream" {
+		return "glass_stream", "POST"
+	}
 	return "", ""
 }
 
@@ -352,7 +359,7 @@ func (s *headlessServer) read(w http.ResponseWriter, r *http.Request, route stri
 		if s.closing {
 			state = "shutting_down"
 		}
-		headlessJSON(w, 200, map[string]any{"protocol": "ndappx", "api_version": 1, "version": headlessBuildVersion(), "state": state, "platform": map[string]string{"os": runtime.GOOS, "arch": runtime.GOARCH}, "capabilities": map[string]any{"max_active_vms": 1, "native_glass": true, "glass_focus": glassWindowFocusSupported, "gpu_acceleration": headlessGPUSupported(), "jupyter_first": true, "docker_archive": true}, "defaults": map[string]any{"image": s.config.DefaultImage, "memory_mib": s.defaults.Memory, "cpus": s.defaults.CPUs, "user": s.defaults.User, "home_mode": "persistent", "storage_path": s.defaults.Storage.HostPath}})
+		headlessJSON(w, 200, map[string]any{"protocol": "ndappx", "api_version": 1, "version": headlessBuildVersion(), "state": state, "platform": map[string]string{"os": runtime.GOOS, "arch": runtime.GOARCH}, "capabilities": map[string]any{"max_active_vms": 1, "native_glass": true, "glass_stream": s.glassStreamSupported(), "glass_focus": glassWindowFocusSupported, "gpu_acceleration": headlessGPUSupported(), "jupyter_first": true, "docker_archive": true}, "defaults": map[string]any{"image": s.config.DefaultImage, "memory_mib": s.defaults.Memory, "cpus": s.defaults.CPUs, "user": s.defaults.User, "home_mode": "persistent", "storage_path": s.defaults.Storage.HostPath}})
 	case "operation":
 		id := strings.TrimPrefix(r.URL.Path, "/v1/operations/")
 		op := s.operations[id]
