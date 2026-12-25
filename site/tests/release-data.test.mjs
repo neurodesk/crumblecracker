@@ -26,8 +26,8 @@ for (const includeShell of [false, true]) {
         browser_download_url: `https://github.com/neurodesk/crumblecracker/releases/download/v1.0.0/${product}_v1.0.0_linux_${arch}`,
       }))),
     };
-    const preload = `globalThis.fetch = async (url) => { if (url !== "https://api.github.com/repos/neurodesk/crumblecracker/releases/latest") throw new Error("unexpected url: " + url); return Response.json(${JSON.stringify(latest)}); };`;
-    const env = { ...process.env };
+    const preload = 'globalThis.fetch = async (url) => { if (url !== "https://api.github.com/repos/neurodesk/crumblecracker/releases/latest") throw new Error("unexpected url: " + url); return Response.json(JSON.parse(process.env.MOCK_LATEST)); };';
+    const env = { ...process.env, MOCK_LATEST: JSON.stringify(latest) };
     delete env.GITHUB_REPOSITORY;
     await exec(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script], { env });
     const actual = JSON.parse(await readFile(join(root, "app/release-data.json"), "utf8"));
