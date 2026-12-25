@@ -50,10 +50,10 @@ jobs:
             build_desktops: true
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache-dependency-path: |
@@ -129,7 +129,7 @@ jobs:
             grep -E '[[:space:]][.]rsrc[[:space:]]'
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: crumblecracker-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
@@ -143,8 +143,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: crumblecracker-windows-amd64
           path: dist
@@ -160,7 +160,7 @@ jobs:
         shell: bash
         run: python tools/release-smoke.py "dist/NeurodeskAppX_${RELEASE_VERSION}_windows_amd64.exe"
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
       - name: Check Windows guest execution and non-root shared writes
@@ -183,10 +183,10 @@ jobs:
       TEAM_ID: ${{ secrets.TEAM_ID }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache-dependency-path: |
@@ -408,7 +408,7 @@ jobs:
             grep -F "Usage of SquadVM"
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: crumblecracker-darwin-arm64
           path: |
@@ -425,10 +425,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout release notes
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Download binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
@@ -442,7 +442,7 @@ jobs:
           cat checksums.txt
 
       - name: Upload checksums
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: crumblecracker-checksums
           path: checksums.txt
@@ -450,7 +450,7 @@ jobs:
 
       - name: Create GitHub Release
         if: github.event_name == 'push' || inputs.publish
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ env.RELEASE_VERSION }}
           body_path: RELEASENOTES.md
