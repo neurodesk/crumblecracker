@@ -53,8 +53,11 @@ test("release data contains only the desktop products", () => {
     ["NeurodeskAppX", "SquadVM"].sort(),
   );
 
+  const releasePrefix = release.releaseUrl.replace(/\/tag\/[^/]+$/, "/");
+  assert.match(releasePrefix, /^https:\/\/github\.com\/[^/]+\/[^/]+\/releases\/$/);
+
   for (const asset of release.assets) {
-    assert.ok(asset.url.startsWith("https://github.com/tinyrange/crumblecracker/releases/"));
+    assert.ok(asset.url.startsWith(releasePrefix));
     assert.ok(asset.size > 0);
   }
 });

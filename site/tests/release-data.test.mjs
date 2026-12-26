@@ -42,3 +42,29 @@ for (const includeShell of [false, true]) {
     assert.equal(actual.checksums, latest.html_url);
   });
 }
+
+test("release refresh honors GITHUB_REPOSITORY for forks", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "desktop-release-fork-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "scripts"));
+  await mkdir(join(root, "app"));
+  const script = join(root, "scripts/update-release.mjs");
+  await copyFile(new URL("../scripts/update-release.mjs", import.meta.url), script);
+  const forkRepo = "example-fork/crumblecracker";
+  const latest = {
+    tag_name: "v1.0.0",
+    html_url: `https://github.com/${forkRepo}/releases/tag/v1.0.0`,
+    assets: ["NeurodeskAppX", "SquadVM"].map((product) => ({
+      name: `${product}_v1.0.0_linux_amd64`,
+      size: 1024,
+      browser_download_url: `https://github.com/${forkRepo}/releases/download/v1.0.0/${product}_v1.0.0_linux_amd64`,
+    })),
+  };
+  const preload = 'globalThis.fetch = async (url) => { if (url !== "https://api.github.com/repos/example-fork/crumblecracker/releases/latest") throw new Error("unexpected url: " + url); return Response.json(JSON.parse(process.env.MOCK_LATEST)); };';
+  const env = { ...process.env, GITHUB_REPOSITORY: forkRepo, MOCK_LATEST: JSON.stringify(latest) };
+  await exec(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script], { env });
+  const actual = JSON.parse(await readFile(join(root, "app/release-data.json"), "utf8"));
+  assert.equal(actual.tag, "v1.0.0");
+  assert.equal(actual.releaseUrl, latest.html_url);
+  assert.equal(actual.checksums, latest.html_url);
+});
