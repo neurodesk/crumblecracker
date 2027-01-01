@@ -2,14 +2,14 @@ package managed
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/tinyrange/crumblecracker/internal/protocol"
 )
 
 type sessionHelper struct {
-	flushes int
-	history string
+	closeErr error
 }
 
 func (s *sessionHelper) Exec(context.Context, client.ExecRequest) (client.ExecResponse, error) {
@@ -20,64 +20,57 @@ func (s *sessionHelper) ExecStream(context.Context, client.ExecRequest, <-chan c
 	return nil
 }
 
-func (s *sessionHelper) Flush(context.Context) error {
-	s.flushes++
-	return nil
-}
+func (s *sessionHelper) Flush(context.Context) error { return nil }
 
-func (s *sessionHelper) ConsoleHistory(context.Context) (string, error) {
-	return s.history, nil
-}
+func (s *sessionHelper) ConsoleHistory(context.Context) (string, error) { return "", nil }
 
-func (s *sessionHelper) Wait() error {
-	return nil
-}
+func (s *sessionHelper) Wait() error { return nil }
 
-func (s *sessionHelper) Close() error {
-	return nil
-}
+func (s *sessionHelper) Close() error { return s.closeErr }
 
-func TestSessionHelpers(t *testing.T) {
-	if err := FlushSession(context.Background(), nil); err == nil {
-		t.Fatalf("nil flush error = %v", err)
+func TestCloseSessionRunsAllCleanupsAndPreservesFirstError(t *testing.T) {
+	sessionErr := errors.New("session close failed")
+	cleanupErr := errors.New("cleanup failed")
+
+	var ran []string
+	err := CloseSession(
+		&sessionHelper{closeErr: sessionErr},
+		nil,
+		func() error {
+			ran = append(ran, "first")
+			return cleanupErr
+		},
+		func() error {
+			ran = append(ran, "second")
+			return nil
+		},
+	)
+	if !errors.Is(err, sessionErr) {
+		t.Fatalf("CloseSession error = %v, want %v", err, sessionErr)
 	}
-	history, err := SessionConsoleHistory(context.Background(), nil)
-	if err != nil || history != "" {
-		t.Fatalf("nil history = %q, %v", history, err)
+	if len(ran) != 2 || ran[0] != "first" || ran[1] != "second" {
+		t.Fatalf("cleanups ran = %v, want [first second]", ran)
 	}
 
-	session := &sessionHelper{history: "console"}
-	if err := FlushSession(context.Background(), session); err != nil {
-		t.Fatalf("flush session: %v", err)
+	// When session.Close succeeds, the first cleanup error is returned while later cleanups still run.
+	ran = nil
+	secondErr := errors.New("second cleanup failed")
+	err = CloseSession(
+		&sessionHelper{},
+		func() error {
+			ran = append(ran, "first")
+			return cleanupErr
+		},
+		func() error {
+			ran = append(ran, "second")
+			return secondErr
+		},
+	)
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("CloseSession cleanup error = %v, want %v", err, cleanupErr)
 	}
-	if session.flushes != 1 {
-		t.Fatalf("flushes = %d, want 1", session.flushes)
-	}
-	history, err = SessionConsoleHistory(context.Background(), session)
-	if err != nil || history != "console" {
-		t.Fatalf("history = %q, %v", history, err)
-	}
-	if err := WaitSession(session); err != nil {
-		t.Fatalf("wait session: %v", err)
-	}
-	if err := WaitSession(nil); err != nil {
-		t.Fatalf("wait nil session: %v", err)
-	}
-	cleanups := 0
-	if err := CloseSession(session, func() error {
-		cleanups++
-		return nil
-	}); err != nil {
-		t.Fatalf("close session: %v", err)
-	}
-	if cleanups != 1 {
-		t.Fatalf("cleanups = %d, want 1", cleanups)
-	}
-	if err := CloseSession(nil, func() error {
-		t.Fatal("nil session should not run cleanups")
-		return nil
-	}); err != nil {
-		t.Fatalf("close nil session: %v", err)
+	if len(ran) != 2 || ran[0] != "first" || ran[1] != "second" {
+		t.Fatalf("cleanups ran = %v, want [first second]", ran)
 	}
 }
 

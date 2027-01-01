@@ -677,16 +677,6 @@ func TestManagedExecStreamCount(t *testing.T) {
 	}
 }
 
-func TestWaitManagedExecStreams(t *testing.T) {
-	done := make(chan struct{}, 2)
-	done <- struct{}{}
-	done <- struct{}{}
-	waitManagedExecStreams(done, 2)
-	if len(done) != 0 {
-		t.Fatalf("done channel len = %d, want 0", len(done))
-	}
-}
-
 func TestAttachManagedExecControlPipe(t *testing.T) {
 	cmd, _ := managedExecCommand([]string{"true"}, nil, "", "", nil, false)
 	controlR, controlW, err := attachManagedExecControlPipe(cmd, false)

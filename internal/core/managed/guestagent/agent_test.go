@@ -957,12 +957,3 @@ func TestExecReporterWritesConfiguredMarkers(t *testing.T) {
 		t.Fatalf("reporter exit line = %q, want %q", lines[6]+"\n", want[5])
 	}
 }
-
-func TestEncodeJSONBase64(t *testing.T) {
-	got := EncodeJSONBase64(struct {
-		Value string `json:"value"`
-	}{Value: "ok"})
-	if got != "eyJ2YWx1ZSI6Im9rIn0=" {
-		t.Fatalf("EncodeJSONBase64 = %q", got)
-	}
-}

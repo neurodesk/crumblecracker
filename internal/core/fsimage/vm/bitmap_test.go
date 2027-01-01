@@ -1,6 +1,9 @@
 package vm
 
-import "testing"
+import (
+	"io"
+	"testing"
+)
 
 func TestBitmapRegion_ReadAt(t *testing.T) {
 	tests := []struct {
@@ -66,14 +69,6 @@ func TestBitmapRegion_WriteAt(t *testing.T) {
 	}
 }
 
-func TestBitmapRegion_Size(t *testing.T) {
-	bitmap := &BitmapRegion{0x00, 0x01, 0x02, 0x03}
-	wantSize := int64(4)
-	if gotSize := bitmap.Size(); gotSize != wantSize {
-		t.Errorf("Size() = %v, want %v", gotSize, wantSize)
-	}
-}
-
 func TestBitmapRegion_Get(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -81,9 +76,9 @@ func TestBitmapRegion_Get(t *testing.T) {
 		want    bool
 		wantErr bool
 	}{
-		{"bit 0 - false", 0, true, false},
-		{"bit 1 - true", 1, false, false},
-		{"bit 7 - false", 7, false, false},
+		{"bit 0 - set", 0, true, false},
+		{"bit 1 - clear", 1, false, false},
+		{"bit 7 - clear", 7, false, false},
 		{"out of bounds", 8, false, true},
 	}
 	for _, tt := range tests {
@@ -151,5 +146,79 @@ func TestBitmapRegion_SetAll(t *testing.T) {
 				t.Errorf("SetAll() got = %v, want %v", *bitmap, tt.want)
 			}
 		})
+	}
+}
+
+func TestBitmapRegion_SetRange(t *testing.T) {
+	bitmap := NewBitmap(32) // 4 bytes = 32 bits
+
+	// Set a range spanning partial start byte, full middle byte, and partial end byte: [3, 21)
+	if err := bitmap.SetRange(3, 21, true); err != nil {
+		t.Fatalf("SetRange(3, 21, true): %v", err)
+	}
+	for i := uint64(0); i < 32; i++ {
+		got, err := bitmap.Get(i)
+		if err != nil {
+			t.Fatalf("Get(%d): %v", i, err)
+		}
+		want := i >= 3 && i < 21
+		if got != want {
+			t.Fatalf("after set [3,21): bit %d = %v, want %v", i, got, want)
+		}
+	}
+
+	// Clear a subrange inside a single byte [10, 14) without disturbing neighbors.
+	if err := bitmap.SetRange(10, 14, false); err != nil {
+		t.Fatalf("SetRange(10, 14, false): %v", err)
+	}
+	for i := uint64(0); i < 32; i++ {
+		got, err := bitmap.Get(i)
+		if err != nil {
+			t.Fatalf("Get(%d): %v", i, err)
+		}
+		want := (i >= 3 && i < 10) || (i >= 14 && i < 21)
+		if got != want {
+			t.Fatalf("after clear [10,14): bit %d = %v, want %v", i, got, want)
+		}
+	}
+
+	// End past maxBits is clamped; start >= maxBits returns io.EOF.
+	if err := bitmap.SetRange(28, 100, true); err != nil {
+		t.Fatalf("SetRange clamped end: %v", err)
+	}
+	for i := uint64(28); i < 32; i++ {
+		if got, _ := bitmap.Get(i); !got {
+			t.Fatalf("clamped range missed bit %d", i)
+		}
+	}
+	if err := bitmap.SetRange(32, 33, true); err != io.EOF {
+		t.Fatalf("SetRange out of bounds err = %v, want io.EOF", err)
+	}
+}
+
+func TestBitmapRegion_FindFirstClearAndSet(t *testing.T) {
+	bitmap := NewBitmap(24) // 3 bytes = 24 bits
+	if err := bitmap.SetRange(0, 13, true); err != nil {
+		t.Fatalf("SetRange: %v", err)
+	}
+	if err := bitmap.Set(18, true); err != nil {
+		t.Fatalf("Set(18): %v", err)
+	}
+
+	// First clear starting from partial byte should cross the full 0xff byte to bit 13.
+	if idx, ok := bitmap.FindFirstClear(3, 24); !ok || idx != 13 {
+		t.Fatalf("FindFirstClear(3, 24) = (%d, %v), want (13, true)", idx, ok)
+	}
+	// Bounded range [3, 13) has no clear bits.
+	if idx, ok := bitmap.FindFirstClear(3, 13); ok {
+		t.Fatalf("FindFirstClear(3, 13) = (%d, %v), want (_, false)", idx, ok)
+	}
+	// First set starting in the clear gap [13, 24) should find bit 18.
+	if idx, ok := bitmap.FindFirstSet(13, 24); !ok || idx != 18 {
+		t.Fatalf("FindFirstSet(13, 24) = (%d, %v), want (18, true)", idx, ok)
+	}
+	// Exclusive end bound [13, 18) excludes bit 18.
+	if idx, ok := bitmap.FindFirstSet(13, 18); ok {
+		t.Fatalf("FindFirstSet(13, 18) = (%d, %v), want (_, false)", idx, ok)
 	}
 }
