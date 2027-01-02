@@ -87,12 +87,16 @@ func TestHeadlessGuestIntegration(t *testing.T) {
 		}
 		if pass == 0 {
 			run("/bin/sh", "-c", "ls / >/dev/null; printf 'shared-data' > /data/headless-check; test \"$(ls -A /data)\" = 'headless-check'; printf 'persistent-home' > /home/jovyan/headless-check")
+			run("/bin/sh", "-c", "printf 'from-storage' > /home/jovyan/neurodesktop-storage/check.txt; test \"$(cat /neurodesktop-storage/check.txt)\" = 'from-storage'")
 		} else if ephemeral {
 			run("/bin/sh", "-c", "test ! -e /home/jovyan/headless-check")
 		} else {
 			if got := run("cat", "/home/jovyan/headless-check"); got != "persistent-home" {
 				t.Fatalf("home lost: %q", got)
 			}
+		}
+		if data, err := os.ReadFile(filepath.Join(storage, "check.txt")); err != nil || string(data) != "from-storage" {
+			t.Fatalf("primary storage write-through: %q %v", data, err)
 		}
 		if data, err := os.ReadFile(filepath.Join(additional, "headless-check")); err != nil || string(data) != "shared-data" {
 			t.Fatalf("additional directory write-through: %q %v", data, err)

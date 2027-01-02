@@ -402,6 +402,9 @@ func (d *headlessRuntimeDriver) Start(ctx context.Context, id string, req headle
 	if err != nil {
 		return err
 	}
+	if err := d.linkHeadlessShares(ctx, id, req); err != nil {
+		return err
+	}
 	if req.Display.GPU && strings.TrimSpace(d.config.ExperimentalGPUDesktopSetup) != "" {
 		progress("configuring_graphics")
 		setupStart := time.Now()
@@ -413,8 +416,57 @@ func (d *headlessRuntimeDriver) Start(ctx context.Context, id string, req headle
 	}
 	if req.Jupyter != nil {
 		progress("starting_jupyter")
-		return d.startJupyter(ctx, id, req.Jupyter.HostPort, hasGuestSharePath(req.Shares, "/data"))
+		return d.startJupyter(ctx, id, req.Jupyter.HostPort)
 	}
+	return nil
+}
+
+func (d *headlessRuntimeDriver) linkHeadlessShares(ctx context.Context, id string, req headlessVMRequest) error {
+	isNeurodeskStorage := d.config.GuestStorageMount == "/vmsh-neurodesktop-storage"
+	opts := headlessShareLinkOptions{
+		StorageSrc:      d.config.GuestStorageMount,
+		StorageRoot:     "/neurodesktop-storage",
+		HomeDir:         "/home/jovyan",
+		DataSrc:         "/data",
+		LinkStorageRoot: isNeurodeskStorage && !shareOverlapsPath(req.Shares, "/neurodesktop-storage"),
+		LinkStorageHome: isNeurodeskStorage && !shareOverlapsPath(req.Shares, "/home/jovyan/neurodesktop-storage"),
+		LinkData:        hasGuestSharePath(req.Shares, "/data") && !shareOverlapsPath(req.Shares, "/home/jovyan/data"),
+		UseRunuser:      true,
+	}
+	script := buildHeadlessShareLinkScript(opts)
+	if script == "" {
+		return nil
+	}
+	api := d.machine(id)
+	if api == nil {
+		return nil
+	}
+	response, err := api.RunInContext(ctx, id, client.RunRequest{
+		User:           "root",
+		Command:        []string{"/bin/sh", "-c", script},
+		TimeoutSeconds: 30,
+	})
+	log := d.config.log
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		log.event("headless_shares_link_failed", "vm_id", id, "cause", logCause(err))
+		return nil
+	}
+	preserved := strings.Contains(response.Output, "home_storage=preserved_non_empty")
+	if preserved {
+		log.event("headless_storage_preserved", "vm_id", id, "path", "/home/jovyan/neurodesktop-storage")
+	}
+	if response.ExitCode != 0 {
+		log.event("headless_shares_link_failed", "vm_id", id, "exit_code", response.ExitCode)
+		return nil
+	}
+	log.event("headless_shares_linked", "vm_id", id,
+		"storage_root", opts.LinkStorageRoot,
+		"storage_home", opts.LinkStorageHome,
+		"data_home", opts.LinkData,
+		"storage_preserved", preserved)
 	return nil
 }
 

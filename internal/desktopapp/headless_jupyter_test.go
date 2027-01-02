@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -116,4 +117,228 @@ func TestLocalArchiveRequestRejectsRelativePaths(t *testing.T) {
 	if !strings.Contains(string(data), "candidate with spaces.tar") {
 		t.Fatal("archive path changed")
 	}
+}
+
+func TestShareOverlapsPath(t *testing.T) {
+	shares := []headlessShare{
+		{HostPath: "/host/a", GuestPath: "/home/jovyan/neurodesktop-storage"},
+		{HostPath: "/host/b", GuestPath: "/data"},
+	}
+	for _, tc := range []struct {
+		target string
+		want   bool
+	}{
+		{"/home/jovyan/neurodesktop-storage", true},
+		{"/home/jovyan/neurodesktop-storage/containers", true},
+		{"/home/jovyan", true},
+		{"/home/jovyan/neurodesktop-storage-2", false},
+		{"/neurodesktop-storage", false},
+		{"/data", true},
+		{"/data/sub", true},
+		{"/data2", false},
+	} {
+		if got := shareOverlapsPath(shares, tc.target); got != tc.want {
+			t.Fatalf("shareOverlapsPath(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestBuildHeadlessShareLinkScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh guest script test runs on Unix")
+	}
+	runScript := func(t *testing.T, script string) (string, int) {
+		t.Helper()
+		cmd := exec.Command("/bin/sh", "-c", script)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return string(out), 0
+		}
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return string(out), exitErr.ExitCode()
+		}
+		t.Fatalf("exec failed: %v", err)
+		return "", -1
+	}
+
+	t.Run("no env var interpolation in generated script", func(t *testing.T) {
+		script := buildHeadlessShareLinkScript(headlessShareLinkOptions{
+			StorageSrc:      "/vmsh-neurodesktop-storage",
+			StorageRoot:     "/neurodesktop-storage",
+			HomeDir:         "/home/jovyan",
+			DataSrc:         "/data",
+			LinkStorageRoot: true,
+			LinkStorageHome: true,
+			LinkData:        true,
+			UseRunuser:      true,
+		})
+		if strings.Contains(script, "ND_") {
+			t.Fatalf("unexpected ND_* env override in script:\n%s", script)
+		}
+		if !strings.Contains(script, "ln -sT") {
+			t.Fatalf("expected ln -sT in script:\n%s", script)
+		}
+	})
+
+	t.Run("links empty root storage, missing home storage, and data, and is idempotent on second run", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := filepath.Join(tmp, "vmsh-neurodesktop-storage")
+		root := filepath.Join(tmp, "neurodesktop-storage")
+		home := filepath.Join(tmp, "home-jovyan")
+		data := filepath.Join(tmp, "data")
+		for _, d := range []string{src, root, home, data} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := buildHeadlessShareLinkScript(headlessShareLinkOptions{
+			StorageSrc:      src,
+			StorageRoot:     root,
+			HomeDir:         home,
+			DataSrc:         data,
+			LinkStorageRoot: true,
+			LinkStorageHome: true,
+			LinkData:        true,
+			UseRunuser:      false,
+		})
+		for pass := 1; pass <= 2; pass++ {
+			out, code := runScript(t, script)
+			if code != 0 {
+				t.Fatalf("pass %d failed (exit %d): %s", pass, code, out)
+			}
+			for _, pair := range [][2]string{
+				{root, src},
+				{filepath.Join(home, "neurodesktop-storage"), src},
+				{filepath.Join(home, "data"), data},
+			} {
+				target, err := os.Readlink(pair[0])
+				if err != nil || target != pair[1] {
+					t.Fatalf("pass %d: expected symlink %s -> %s, got %q (err=%v)", pass, pair[0], pair[1], target, err)
+				}
+			}
+		}
+	})
+
+	t.Run("replaces home storage only when empty or sole empty containers dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := filepath.Join(tmp, "vmsh-neurodesktop-storage")
+		home := filepath.Join(tmp, "home-jovyan")
+		fallbackContainers := filepath.Join(home, "neurodesktop-storage", "containers")
+		for _, d := range []string{src, fallbackContainers} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := buildHeadlessShareLinkScript(headlessShareLinkOptions{
+			StorageSrc:      src,
+			HomeDir:         home,
+			LinkStorageHome: true,
+			UseRunuser:      false,
+		})
+		out, code := runScript(t, script)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d: %s", code, out)
+		}
+		target, err := os.Readlink(filepath.Join(home, "neurodesktop-storage"))
+		if err != nil || target != src {
+			t.Fatalf("expected home storage symlink -> %s, got %q (err=%v)", src, target, err)
+		}
+	})
+
+	t.Run("does not remove empty containers dir when sibling file exists in home storage", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := filepath.Join(tmp, "vmsh-neurodesktop-storage")
+		home := filepath.Join(tmp, "home-jovyan")
+		containersDir := filepath.Join(home, "neurodesktop-storage", "containers")
+		siblingFile := filepath.Join(home, "neurodesktop-storage", ".bash_history")
+		for _, d := range []string{src, containersDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(siblingFile, []byte("ls\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		script := buildHeadlessShareLinkScript(headlessShareLinkOptions{
+			StorageSrc:      src,
+			HomeDir:         home,
+			LinkStorageHome: true,
+			UseRunuser:      false,
+		})
+		out, code := runScript(t, script)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d: %s", code, out)
+		}
+		if !strings.Contains(out, "home_storage=preserved_non_empty") {
+			t.Fatalf("expected preserved_non_empty diagnostic, got %q", out)
+		}
+		if _, err := os.Stat(containersDir); err != nil {
+			t.Fatalf("empty containers dir must not be deleted when directory is kept: %v", err)
+		}
+		if _, err := os.Stat(siblingFile); err != nil {
+			t.Fatalf("sibling file must survive: %v", err)
+		}
+	})
+
+	t.Run("preserves existing custom symlink without modifying it", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := filepath.Join(tmp, "vmsh-neurodesktop-storage")
+		custom := filepath.Join(tmp, "custom")
+		root := filepath.Join(tmp, "neurodesktop-storage")
+		home := filepath.Join(tmp, "home-jovyan")
+		for _, d := range []string{src, custom, home} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(custom, root); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(custom, filepath.Join(home, "neurodesktop-storage")); err != nil {
+			t.Fatal(err)
+		}
+		script := buildHeadlessShareLinkScript(headlessShareLinkOptions{
+			StorageSrc:      src,
+			StorageRoot:     root,
+			HomeDir:         home,
+			LinkStorageRoot: true,
+			LinkStorageHome: true,
+			UseRunuser:      false,
+		})
+		out, code := runScript(t, script)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d: %s", code, out)
+		}
+		for _, p := range []string{root, filepath.Join(home, "neurodesktop-storage")} {
+			target, err := os.Readlink(p)
+			if err != nil || target != custom {
+				t.Fatalf("expected custom symlink %s -> %s preserved, got %q (err=%v)", p, custom, target, err)
+			}
+		}
+	})
+
+	t.Run("skips home storage when share overlaps home storage path", func(t *testing.T) {
+		tmp := t.TempDir()
+		src := filepath.Join(tmp, "vmsh-neurodesktop-storage")
+		home := filepath.Join(tmp, "home-jovyan")
+		containersDir := filepath.Join(home, "neurodesktop-storage", "containers")
+		for _, d := range []string{src, containersDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		shares := []headlessShare{{HostPath: "/host", GuestPath: "/home/jovyan/neurodesktop-storage"}}
+		script := buildHeadlessShareLinkScript(headlessShareLinkOptions{
+			StorageSrc:      src,
+			HomeDir:         home,
+			LinkStorageHome: !shareOverlapsPath(shares, "/home/jovyan/neurodesktop-storage"),
+			UseRunuser:      false,
+		})
+		if script != "" {
+			t.Fatalf("expected empty script when home storage is overlapped by user share, got:\n%s", script)
+		}
+		if _, err := os.Stat(containersDir); err != nil {
+			t.Fatalf("share containers dir should be untouched: %v", err)
+		}
+	})
 }
