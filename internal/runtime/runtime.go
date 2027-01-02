@@ -66,6 +66,15 @@ func (s *Runtime) ShutdownContext(ctx context.Context) error { return s.vms.Shut
 func (s *Runtime) ShutdownInstanceWithIDContext(ctx context.Context, id string) error {
 	return s.vms.ShutdownInstance(ctx, id)
 }
+
+// AddShareWithIDContext mounts a host directory in a running VM.
+func (s *Runtime) AddShareWithIDContext(ctx context.Context, id string, share client.ShareMount) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.vms.AddShareTo(ctx, id, share)
+}
+
 func (s *Runtime) InstanceStatusOfContext(ctx context.Context, id string) (client.InstanceState, error) {
 	if err := ctx.Err(); err != nil {
 		return client.InstanceState{}, err
