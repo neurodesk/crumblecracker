@@ -208,7 +208,10 @@ func bootToConditionWithDevicesAndCPUs(ctx context.Context, kernel []byte, initr
 	if err != nil {
 		return "", fmt.Errorf("prepare boot: %w", err)
 	}
-	if err := installBootACPIForZeroPage(vm.Memory(), plan.ZeroPageGPA, cpus); err != nil {
+	// Legacy PCI scan (`pci=conf1`) for NVMe requires omitting the FADT/DSDT so
+	// Linux does not skip legacy PCI enumeration when no ACPI PCI host bridge is
+	// defined in the DSDT.
+	if err := installBootACPIForZeroPageWithOptions(vm.Memory(), plan.ZeroPageGPA, cpus, nvmeBlock == nil); err != nil {
 		return "", fmt.Errorf("install acpi: %w", err)
 	}
 	if err := vm.SetLongMode(plan.EntryGPA, plan.ZeroPageGPA, plan.StackTopGPA, plan.PagingBase); err != nil {
@@ -498,7 +501,7 @@ func newRestoredBootPlatform(vm *VM, uart *serial.UART8250) *bootPlatform {
 }
 
 func newBootPlatformWithOptions(vm *VM, uart *serial.UART8250, attachUARTIRQ bool) *bootPlatform {
-	p := &bootPlatform{vm: vm, uart: uart, start: time.Now()}
+	p := &bootPlatform{vm: vm, uart: uart, acpiPM: NewACPIPM(), start: time.Now()}
 	p.pic.master.vectorBase = 0x20
 	p.pic.slave.vectorBase = 0x28
 	p.pic.master.mask = 0xff

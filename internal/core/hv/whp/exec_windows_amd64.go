@@ -454,8 +454,24 @@ func runManagedExecVMMulti(ctx context.Context, vm *VM, platform *bootPlatform, 
 	}
 	defer func() {
 		cancel()
-		_ = vm.CancelRun()
+		stopCancel := make(chan struct{})
+		cancelDone := make(chan struct{})
+		go func() {
+			defer close(cancelDone)
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				_ = vm.CancelRun()
+				select {
+				case <-stopCancel:
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
 		wg.Wait()
+		close(stopCancel)
+		<-cancelDone
 	}()
 
 	stopWakeups := startPendingIRQWakeups(vm, platform)

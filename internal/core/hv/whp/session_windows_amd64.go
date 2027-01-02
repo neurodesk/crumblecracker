@@ -22,9 +22,63 @@ import (
 	"github.com/tinyrange/crumblecracker/internal/protocol"
 )
 
+type sessionDone struct {
+	ch   chan struct{}
+	once sync.Once
+	mu   sync.Mutex
+	err  error
+}
+
+func newSessionDone() *sessionDone {
+	return &sessionDone{ch: make(chan struct{})}
+}
+
+func (d *sessionDone) finish(err error) {
+	if d == nil {
+		return
+	}
+	d.once.Do(func() {
+		d.mu.Lock()
+		d.err = err
+		d.mu.Unlock()
+		close(d.ch)
+	})
+}
+
+func (d *sessionDone) wait() error {
+	if d == nil {
+		return nil
+	}
+	<-d.ch
+	return d.result()
+}
+
+func (d *sessionDone) result() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.err
+}
+
+func (d *sessionDone) done() <-chan struct{} {
+	if d == nil {
+		return nil
+	}
+	return d.ch
+}
+
+func sessionExitError(err error) error {
+	if err != nil {
+		return fmt.Errorf("managed session exited: %w", err)
+	}
+	return fmt.Errorf("managed session exited")
+}
+
 type ManagedSession struct {
 	cancel            context.CancelFunc
-	doneCh            chan error
+	done              *sessionDone
 	control           io.ReadWriteCloser
 	listener          io.Closer
 	clipboardListener io.Closer
@@ -35,8 +89,6 @@ type ManagedSession struct {
 	transcript        *vmruntime.SerialTranscript
 	serialOut         *vmruntime.SerialTranscript
 	platform          *bootPlatform
-	waitOnce          sync.Once
-	waitErr           error
 	sendMu            sync.Mutex
 	nextID            atomic.Uint64
 	dmesg             bool
@@ -133,7 +185,7 @@ func StartManagedSessionWithNetOptions(ctx context.Context, kernel []byte, initr
 	if displayListener != nil {
 		go serveDisplayConnections(runCtx, displayListener, desktop)
 	}
-	doneCh := make(chan error, 1)
+	done := newSessionDone()
 	go func() {
 		err := runManagedExecVM(runCtx, vm, platform, serialOut)
 		if desktop != nil {
@@ -141,7 +193,7 @@ func StartManagedSessionWithNetOptions(ctx context.Context, kernel []byte, initr
 		}
 		platform.Close()
 		err = errors.Join(err, vm.Close())
-		doneCh <- err
+		done.finish(err)
 	}()
 
 	var control virtio.VsockConn
@@ -157,7 +209,8 @@ func StartManagedSessionWithNetOptions(ctx context.Context, kernel []byte, initr
 		return nil, transcriptError(err, serialOut.String(), controlTranscript.String())
 	case conn := <-connCh:
 		control = conn
-	case err := <-doneCh:
+	case <-done.done():
+		err := done.result()
 		cancel()
 		closeManagedDisplayListeners(clipboardListener, displayListener)
 		_ = listener.Close()
@@ -229,7 +282,7 @@ func StartManagedSessionWithNetOptions(ctx context.Context, kernel []byte, initr
 
 	return &ManagedSession{
 		cancel:            cancel,
-		doneCh:            doneCh,
+		done:              done,
 		control:           control,
 		listener:          listener,
 		clipboardListener: clipboardListener,
@@ -302,6 +355,42 @@ func (s *ManagedSession) Desktop() *virtio.Desktop {
 	return s.desktop
 }
 
+func (s *ManagedSession) waitForTranscriptCommand(ctx context.Context, start int, commandID string, predicate func(string) bool) (string, error) {
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		segment string
+		err     error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		segment, err := s.transcript.WaitForCommand(waitCtx, start, commandID, predicate)
+		resultCh <- result{segment: segment, err: err}
+	}()
+	select {
+	case res := <-resultCh:
+		return res.segment, res.err
+	case <-s.done.done():
+		select {
+		case res := <-resultCh:
+			if res.err == nil {
+				return res.segment, nil
+			}
+		default:
+		}
+		return "", sessionExitError(s.done.result())
+	case <-ctx.Done():
+		select {
+		case res := <-resultCh:
+			if res.err == nil {
+				return res.segment, nil
+			}
+		default:
+		}
+		return "", ctx.Err()
+	}
+}
+
 func (s *ManagedSession) Exec(ctx context.Context, req client.ExecRequest) (client.ExecResponse, error) {
 	if len(req.Command) == 0 {
 		return client.ExecResponse{}, fmt.Errorf("exec command is required")
@@ -315,7 +404,7 @@ func (s *ManagedSession) Exec(ctx context.Context, req client.ExecRequest) (clie
 	if err := s.sendExecMessage(managedagent.ExecRequest(id, execReq)); err != nil {
 		return client.ExecResponse{}, transcriptError(err, s.serialOut.String(), s.transcript.String())
 	}
-	segment, err := s.transcript.WaitForCommand(ctx, start, id, func(text string) bool {
+	segment, err := s.waitForTranscriptCommand(ctx, start, id, func(text string) bool {
 		_, _, _, ok := vmruntime.ExtractManagedExecResult(text, id, s.dmesg)
 		return ok
 	})
@@ -343,7 +432,7 @@ func (s *ManagedSession) Flush(ctx context.Context) error {
 	if err := s.sendExecMessage(managedagent.SyncRequest(id)); err != nil {
 		return transcriptError(err, s.serialOut.String(), s.transcript.String())
 	}
-	segment, err := s.transcript.WaitForCommand(ctx, start, id, func(text string) bool {
+	segment, err := s.waitForTranscriptCommand(ctx, start, id, func(text string) bool {
 		_, _, _, ok := vmruntime.ExtractManagedExecResult(text, id, s.dmesg)
 		return ok
 	})
@@ -454,11 +543,8 @@ func (s *ManagedSession) streamExecEvents(ctx context.Context, start int, id str
 		},
 		Wait: func(context.Context) error {
 			select {
-			case vmErr := <-s.doneCh:
-				select {
-				case s.doneCh <- vmErr:
-				default:
-				}
+			case <-s.done.done():
+				vmErr := s.done.result()
 				if vmErr == nil {
 					return fmt.Errorf("VM exited during exec")
 				}
@@ -506,28 +592,21 @@ func (s *ManagedSession) Wait() error {
 }
 
 func (s *ManagedSession) waitDone() error {
-	if s == nil || s.doneCh == nil {
+	if s == nil || s.done == nil {
 		return nil
 	}
-	s.waitOnce.Do(func() {
-		s.waitErr = <-s.doneCh
-	})
-	return s.waitErr
+	return s.done.wait()
 }
 
 func (s *ManagedSession) waitDoneTimeout(timeout time.Duration) error {
-	if s == nil || s.doneCh == nil {
+	if s == nil || s.done == nil {
 		return nil
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- s.waitDone()
-	}()
 	select {
-	case err := <-errCh:
-		return err
+	case <-s.done.done():
+		return s.done.result()
 	case <-timer.C:
 		return fmt.Errorf("timed out waiting for managed session to stop")
 	}

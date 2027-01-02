@@ -281,6 +281,9 @@ func TestHeadlessGPUFallback(t *testing.T) {
 			}
 			s.driver = driver
 			body := `{"image_id":"img_test","display":{"width":1280},"home":{"id":"existing"}}`
+			if !headlessPersistentHomeSupported() {
+				body = `{"image_id":"img_test","display":{"width":1280},"home":{"mode":"ephemeral"}}`
+			}
 			if tc.explicit {
 				body = `{"image_id":"img_test","display":{"gpu_acceleration":true}}`
 			}
@@ -516,4 +519,152 @@ func TestHeadlessProgressParallelRatesCacheAndStall(t *testing.T) {
 	if snapshot.Total != nil || snapshot.ETA != nil {
 		t.Fatal("undiscovered work presented as known")
 	}
+}
+
+func TestHeadlessHomeModeDefaultsAndValidation(t *testing.T) {
+	restore := headlessPersistentHomeSupported
+	t.Cleanup(func() { headlessPersistentHomeSupported = restore })
+
+	t.Run("unsupported platform defaults to ephemeral and rejects persistent", func(t *testing.T) {
+		headlessPersistentHomeSupported = func() bool { return false }
+		config, err := normalizeConfig(Config{
+			ProductName:          "test",
+			Kind:                 "ndappx",
+			DefaultImage:         "example.org/image:tag",
+			DefaultMemoryMB:      256,
+			DefaultCPUs:          1,
+			DefaultEphemeralHome: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake := &headlessFake{closeGlass: make(chan struct{}, 1), focusedGlass: make(chan struct{}, 1)}
+		s := newHeadlessServer(config, t.TempDir(), "127.0.0.1:49152", "test-secret", fake)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_ = s.shutdown(ctx)
+		})
+		s.images["img_test"] = headlessImage{ID: "img_test"}
+
+		infoResp := testHeadlessRequest(s, "GET", "/v1/info", "", "")
+		if infoResp.Code != 200 {
+			t.Fatalf("info: %d %s", infoResp.Code, infoResp.Body.String())
+		}
+		var info struct {
+			Defaults struct {
+				HomeMode string `json:"home_mode"`
+			} `json:"defaults"`
+		}
+		if err := json.Unmarshal(infoResp.Body.Bytes(), &info); err != nil {
+			t.Fatal(err)
+		}
+		if info.Defaults.HomeMode != "ephemeral" {
+			t.Fatalf("defaults.home_mode = %q, want ephemeral", info.Defaults.HomeMode)
+		}
+
+		// Explicit persistent home is rejected immediately with structured 422.
+		persistResp := testHeadlessRequest(s, "POST", "/v1/vms", `{"image_id":"img_test","home":{"mode":"persistent"}}`, "")
+		if persistResp.Code != 422 {
+			t.Fatalf("explicit persistent status = %d, want 422: %s", persistResp.Code, persistResp.Body.String())
+		}
+		var errBody struct {
+			Error headlessError `json:"error"`
+		}
+		if err := json.Unmarshal(persistResp.Body.Bytes(), &errBody); err != nil {
+			t.Fatal(err)
+		}
+		if errBody.Error.Code != "unsupported_configuration" || errBody.Error.Details["field"] != "home.mode" {
+			t.Fatalf("unexpected error payload: %+v", errBody.Error)
+		}
+		if fake.starts != 0 {
+			t.Fatalf("persistent request should not start VM, starts=%d", fake.starts)
+		}
+
+		// Supplying only home.id without mode also implies persistent home -> 422.
+		idOnlyResp := testHeadlessRequest(s, "POST", "/v1/vms", `{"image_id":"img_test","home":{"id":"work"}}`, "")
+		if idOnlyResp.Code != 422 {
+			t.Fatalf("home.id-only status = %d, want 422: %s", idOnlyResp.Code, idOnlyResp.Body.String())
+		}
+		var idOnlyErr struct {
+			Error headlessError `json:"error"`
+		}
+		if err := json.Unmarshal(idOnlyResp.Body.Bytes(), &idOnlyErr); err != nil {
+			t.Fatal(err)
+		}
+		if idOnlyErr.Error.Code != "unsupported_configuration" || idOnlyErr.Error.Details["field"] != "home.mode" {
+			t.Fatalf("unexpected home.id-only error payload: %+v", idOnlyErr.Error)
+		}
+
+		// Explicitly requesting ephemeral mode with home.id remains 400 invalid_request.
+		ephIDResp := testHeadlessRequest(s, "POST", "/v1/vms", `{"image_id":"img_test","home":{"mode":"ephemeral","id":"work"}}`, "")
+		if ephIDResp.Code != 400 {
+			t.Fatalf("ephemeral+id status = %d, want 400: %s", ephIDResp.Code, ephIDResp.Body.String())
+		}
+
+		// Omitted home defaults to ephemeral and starts cleanly.
+		op := waitHeadlessOperation(t, s, testHeadlessRequest(s, "POST", "/v1/vms", `{"image_id":"img_test"}`, ""))
+		if op.State != "succeeded" {
+			t.Fatalf("omitted home start failed: %+v", op)
+		}
+		vmResp := testHeadlessRequest(s, "GET", "/v1/vms/"+*op.Resource, "", "")
+		var vm headlessVM
+		if err := json.Unmarshal(vmResp.Body.Bytes(), &vm); err != nil {
+			t.Fatal(err)
+		}
+		if vm.Config.Home.Mode != "ephemeral" {
+			t.Fatalf("resolved vm home.mode = %q, want ephemeral", vm.Config.Home.Mode)
+		}
+	})
+
+	t.Run("supported platform honors DefaultEphemeralHome", func(t *testing.T) {
+		headlessPersistentHomeSupported = func() bool { return true }
+		for _, tc := range []struct {
+			name            string
+			defaultEph      bool
+			wantDefaultMode string
+		}{
+			{"default persistent", false, "persistent"},
+			{"default ephemeral", true, "ephemeral"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				config, err := normalizeConfig(Config{
+					ProductName:          "test",
+					Kind:                 "ndappx",
+					DefaultImage:         "example.org/image:tag",
+					DefaultMemoryMB:      256,
+					DefaultCPUs:          1,
+					DefaultEphemeralHome: tc.defaultEph,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fake := &headlessFake{closeGlass: make(chan struct{}, 1), focusedGlass: make(chan struct{}, 1)}
+				s := newHeadlessServer(config, t.TempDir(), "127.0.0.1:49152", "test-secret", fake)
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					defer cancel()
+					_ = s.shutdown(ctx)
+				})
+				s.images["img_test"] = headlessImage{ID: "img_test"}
+
+				infoResp := testHeadlessRequest(s, "GET", "/v1/info", "", "")
+				var info struct {
+					Defaults struct {
+						HomeMode string `json:"home_mode"`
+					} `json:"defaults"`
+				}
+				if err := json.Unmarshal(infoResp.Body.Bytes(), &info); err != nil {
+					t.Fatal(err)
+				}
+				if info.Defaults.HomeMode != tc.wantDefaultMode {
+					t.Fatalf("defaults.home_mode = %q, want %q", info.Defaults.HomeMode, tc.wantDefaultMode)
+				}
+				op := waitHeadlessOperation(t, s, testHeadlessRequest(s, "POST", "/v1/vms", `{"image_id":"img_test","home":{"mode":"persistent"}}`, ""))
+				if op.State != "succeeded" {
+					t.Fatalf("persistent start failed on supported platform: %+v", op)
+				}
+			})
+		}
+	})
 }
