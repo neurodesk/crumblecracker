@@ -185,6 +185,10 @@ func Run(config Config, args []string) (retErr error) {
 		return err
 	}
 	settings.SharedFolder = storageShare.Source
+	folders, err := loadAdditionalFolders(settingsDir)
+	if err != nil {
+		return err
+	}
 	selectedMemoryMB := *memoryMB
 	if !memoryOptionSet && settings.MemoryMB != 0 {
 		selectedMemoryMB = settings.MemoryMB
@@ -388,11 +392,13 @@ func Run(config Config, args []string) (retErr error) {
 			}
 			stopped := make(chan struct{})
 			var stopOnce sync.Once
+			var folderGeneration atomic.Uint64
 			stopVM := func() {
 				stopOnce.Do(func() {
 					shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					_ = api.ShutdownInstanceWithIDContext(shutdownContext, *name)
 					cancel()
+					folders.Stopped(folderGeneration.Load())
 					close(stopped)
 				})
 			}
@@ -435,7 +441,9 @@ func Run(config Config, args []string) (retErr error) {
 			if err != nil {
 				return displayStarted{}, err
 			}
-			startRequest.Shares = []client.ShareMount{selectedShare}
+			folderShares, generation := folders.Boot()
+			folderGeneration.Store(generation)
+			startRequest.Shares = append([]client.ShareMount{selectedShare}, folderShares...)
 			// The native startup view owns the window until the graphical session
 			// is ready, so keep the VM serial stream enabled and show it there.
 			startRequest.Dmesg = true
@@ -550,6 +558,12 @@ func Run(config Config, args []string) (retErr error) {
 			if state.Display == nil {
 				return displayStarted{}, fmt.Errorf("VM started without a graphical display")
 			}
+			runningAPI := api
+			folders.Running(generation, func(share client.ShareMount) error {
+				attachContext, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				return runningAPI.AddShareWithIDContext(attachContext, *name, share)
+			})
 			accelerated := startRequest.Display != nil && startRequest.Display.Accelerated3D
 			if accelerated && strings.TrimSpace(appConfig.ExperimentalGPUDesktopSetup) != "" {
 				publish(desktopStartupProgress("Configuring application graphics"))
@@ -664,6 +678,7 @@ func Run(config Config, args []string) (retErr error) {
 			publishOpenGLShareGroup,
 			automation,
 			*automationAutostart,
+			folders,
 		)
 		cancelDisplay()
 		if windowErr != nil {
@@ -703,6 +718,8 @@ func Run(config Config, args []string) (retErr error) {
 		return fmt.Errorf("prepare image %q: %w", fs.Arg(0), err)
 	}
 	request.Image = imageName
+	folderShares, _ := folders.Boot()
+	request.Shares = append(request.Shares, folderShares...)
 	request.PersistentMounts, persistentHome, err = configuredPersistentHomeMount(activeCacheDir, *name, *home, *ephemeralHome)
 	if err != nil {
 		return err
@@ -774,6 +791,9 @@ func Run(config Config, args []string) (retErr error) {
 		fmt.Println("Home directory is ephemeral.")
 	}
 	fmt.Printf("Storage is shared from %s to %s.\n", storageShare.Source, appConfig.GuestStorageMount)
+	for _, share := range folderShares {
+		fmt.Printf("Storage is shared from %s to %s.\n", share.Source, share.Mount)
+	}
 	fmt.Println("Press Ctrl-C to stop the VM.")
 
 	statusTicker := time.NewTicker(time.Second)

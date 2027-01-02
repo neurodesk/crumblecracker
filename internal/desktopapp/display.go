@@ -221,6 +221,9 @@ type displayViewer struct {
 	lastPointerX        uint32
 	lastPointerY        uint32
 	toolbarError        string
+	folders             *additionalFolders
+	foldersOpen         bool
+	foldersError        string
 	chromeInsets        window.TitleBarInsets
 	cvmfsStatus         client.CVMFSStatusResponse
 	cvmfsActivity       cvmfsActivityPresentation
@@ -304,6 +307,7 @@ func openDisplayWindow(
 	publishOpenGLShareGroup func(context, pixelFormat uintptr),
 	automation *desktopAutomation,
 	automationAutostart bool,
+	folders *additionalFolders,
 ) error {
 	win, err := window.New(title, width, height, true)
 	if err != nil {
@@ -320,6 +324,7 @@ func openDisplayWindow(
 		window:              win,
 		automation:          automation,
 		automationAutostart: automationAutostart,
+		folders:             folders,
 		guestCursor:         newGuestCursorHost(),
 		keysDown:            make(map[window.Key]bool),
 		startup:             initialStartupProgress(),
@@ -2455,6 +2460,9 @@ func (v *displayViewer) drawAppChrome(backingWidth, backingHeight int) {
 	if !captureBounds.Empty() {
 		v.drawRoundedRect(backingWidth, backingHeight, scale, captureBounds, 4, uiSurfaceRaised)
 	}
+	if button := v.foldersButton(width); !button.Empty() {
+		v.drawRoundedRect(backingWidth, backingHeight, scale, button, 4, uiSurfaceRaised)
+	}
 	controls := chromeWindowControlButtons(width, platformWindowControlsAvailable())
 	for _, button := range controls {
 		if v.chromeControlHover == button.control {
@@ -2472,6 +2480,7 @@ func (v *displayViewer) drawAppChrome(backingWidth, backingHeight int) {
 	}
 	// Draw title-bar text after all chrome shapes so it remains on top.
 	v.text.BeginDraw()
+	foldersButton := v.foldersButton(width)
 	folderLabel := "Open shared folder"
 	if folderBounds.Dx() < 140 {
 		folderLabel = "Open folder"
@@ -2479,6 +2488,10 @@ func (v *displayViewer) drawAppChrome(backingWidth, backingHeight int) {
 	v.drawCenteredTextBold(folderLabel, folderBounds, 12, uiText)
 	titleLeft := int(v.chromeInsets.Left) + 8
 	titleRight := folderBounds.Min.X - 8
+	if !foldersButton.Empty() {
+		v.drawCenteredTextBold("+ Folder", foldersButton, 12, uiText)
+		titleRight = foldersButton.Min.X - 8
+	}
 	if !captureBounds.Empty() {
 		captureLabel := "Capture mouse"
 		if v.relativeDesktop {
@@ -2523,6 +2536,9 @@ func (v *displayViewer) drawAppChrome(backingWidth, backingHeight int) {
 	}
 	if v.cvmfsExpanded {
 		v.drawCVMFSDetails(backingWidth, backingHeight, scale, width)
+	}
+	if v.foldersOpen {
+		v.drawFoldersPanel(backingWidth, backingHeight, scale, width)
 	}
 }
 
@@ -3115,6 +3131,9 @@ func (v *displayViewer) handleChromeInput(event window.InputEvent) bool {
 		v.cvmfsExpanded = false
 		return true
 	}
+	if v.handleFoldersPanelInput(event, point, width) {
+		return true
+	}
 	if event.Type != window.InputEventMouseDown && event.Type != window.InputEventMouseUp && event.Type != window.InputEventMouseMove {
 		return false
 	}
@@ -3131,6 +3150,13 @@ func (v *displayViewer) handleChromeInput(event window.InputEvent) bool {
 		}
 		if event.Type == window.InputEventMouseDown && event.Button == window.ButtonLeft {
 			folder, capture := toolbarActionBounds(width, v.chromeInsets, v.mouseCaptureAvailable(), v.cvmfsAvailable)
+			if point.In(v.foldersButton(width)) {
+				v.setFoldersOpen(!v.foldersOpen)
+				return true
+			}
+			if v.foldersOpen {
+				v.setFoldersOpen(false)
+			}
 			if point.In(folder) {
 				v.toolbarError = ""
 				if err := openSharedFolder(v.settings.SharedFolder); err != nil {
