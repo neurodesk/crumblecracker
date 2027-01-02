@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -102,6 +103,55 @@ type pollRequiredFamily struct{ tracker *kernelTrackedFamily }
 // methods, matching the BSD native tracker contract.
 func (t *pollRequiredFamily) Snapshot() map[int]struct{} { return t.tracker.Snapshot() }
 func (t *pollRequiredFamily) Close()                     { t.tracker.Close() }
+
+func TestProcessFamilyContainsDetachedProcessBeforeExit(t *testing.T) {
+	probe, err := os.MkdirTemp("/sys/fs/cgroup", "cc-process-family-test-")
+	if err != nil {
+		t.Skipf("kernel cgroup containment is unavailable: %v", err)
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "detached.pid")
+	command := "setsid sh -c 'trap \"\" TERM HUP INT; exec sleep 30' >/dev/null 2>&1 & echo $! >" + shellQuoteForTest(pidFile)
+	cmd := exec.Command("/bin/sh", "-c", command)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	prepared, err := PrepareProcessFamily(cmd, "detached")
+	if err != nil {
+		t.Fatalf("PrepareProcessFamily: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		prepared.Abort()
+		t.Fatal(err)
+	}
+	family := prepared.Start(cmd.Process.Pid)
+	started := time.Now()
+	if err := cmd.Wait(); err != nil {
+		family.Close()
+		t.Fatalf("wait command: %v", err)
+	}
+	family.Terminate()
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("detached command cleanup took %s", elapsed)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Kill(pid, syscall.SIGKILL)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("detached process %d survived command completion", pid)
+}
 
 func shellQuoteForTest(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"

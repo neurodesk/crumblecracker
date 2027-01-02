@@ -63,6 +63,9 @@ func (s *ActiveExecSet) AcknowledgeControl(id, controlID string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.active[id]; !ok {
+		return
+	}
 	if s.acknowledged[id] == nil {
 		s.acknowledged[id] = make(map[string]struct{})
 	}
