@@ -356,6 +356,9 @@ func (s *ManagedSession) Desktop() *virtio.Desktop {
 }
 
 func (s *ManagedSession) waitForTranscriptCommand(ctx context.Context, start int, commandID string, predicate func(string) bool) (string, error) {
+	if s == nil || s.transcript == nil {
+		return "", fmt.Errorf("managed session is not running")
+	}
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
@@ -367,25 +370,41 @@ func (s *ManagedSession) waitForTranscriptCommand(ctx context.Context, start int
 		segment, err := s.transcript.WaitForCommand(waitCtx, start, commandID, predicate)
 		resultCh <- result{segment: segment, err: err}
 	}()
-	select {
-	case res := <-resultCh:
-		return res.segment, res.err
-	case <-s.done.done():
+	finalCheck := func() (string, bool) {
 		select {
 		case res := <-resultCh:
 			if res.err == nil {
-				return res.segment, nil
+				return res.segment, true
 			}
 		default:
 		}
+		// Give bytes already delivered by the guest one final bounded parse so
+		// a completed command is not reported as failed when exit or timeout
+		// fires in the same scheduler turn.
+		finalCtx, cancelFinal := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancelFinal()
+		segment, err := s.transcript.WaitForCommand(finalCtx, start, commandID, predicate)
+		if err == nil {
+			return segment, true
+		}
+		return "", false
+	}
+	select {
+	case res := <-resultCh:
+		if res.err != nil {
+			if segment, ok := finalCheck(); ok {
+				return segment, nil
+			}
+		}
+		return res.segment, res.err
+	case <-s.done.done():
+		if segment, ok := finalCheck(); ok {
+			return segment, nil
+		}
 		return "", sessionExitError(s.done.result())
 	case <-ctx.Done():
-		select {
-		case res := <-resultCh:
-			if res.err == nil {
-				return res.segment, nil
-			}
-		default:
+		if segment, ok := finalCheck(); ok {
+			return segment, nil
 		}
 		return "", ctx.Err()
 	}

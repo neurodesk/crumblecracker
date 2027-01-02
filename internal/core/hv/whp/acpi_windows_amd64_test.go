@@ -4,12 +4,15 @@ package whp
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/tinyrange/crumblecracker/internal/core/amd64vm"
+	"github.com/tinyrange/crumblecracker/internal/core/vmruntime"
 )
 
 func TestBootMADTMarksVirtioIRQsLevelTriggered(t *testing.T) {
@@ -163,4 +166,49 @@ func TestSessionDoneBroadcastsToAllWaiters(t *testing.T) {
 			t.Fatalf("wait() = %v, want %v", err, wantErr)
 		}
 	}
+}
+
+func TestWaitForTranscriptCommandPrefersCompletedResultOverExitAndCancel(t *testing.T) {
+	const (
+		cmdID  = "42"
+		marker = "__CCX3_EXIT__:42:0\n"
+	)
+	predicate := func(text string) bool {
+		return strings.Contains(text, marker)
+	}
+
+	t.Run("session exited with completed transcript", func(t *testing.T) {
+		transcript := vmruntime.NewSerialTranscript()
+		defer transcript.RetainFrom(0)()
+		_, _ = transcript.Write([]byte("ok\n" + marker))
+		done := newSessionDone()
+		done.finish(nil)
+		session := &ManagedSession{transcript: transcript, done: done}
+
+		got, err := session.waitForTranscriptCommand(context.Background(), 0, cmdID, predicate)
+		if err != nil {
+			t.Fatalf("waitForTranscriptCommand() err = %v, want nil", err)
+		}
+		if !strings.Contains(got, marker) {
+			t.Fatalf("segment = %q, want marker %q", got, marker)
+		}
+	})
+
+	t.Run("context cancelled with completed transcript", func(t *testing.T) {
+		transcript := vmruntime.NewSerialTranscript()
+		defer transcript.RetainFrom(0)()
+		_, _ = transcript.Write([]byte("ok\n" + marker))
+		done := newSessionDone()
+		session := &ManagedSession{transcript: transcript, done: done}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		got, err := session.waitForTranscriptCommand(ctx, 0, cmdID, predicate)
+		if err != nil {
+			t.Fatalf("waitForTranscriptCommand() err = %v, want nil", err)
+		}
+		if !strings.Contains(got, marker) {
+			t.Fatalf("segment = %q, want marker %q", got, marker)
+		}
+	})
 }

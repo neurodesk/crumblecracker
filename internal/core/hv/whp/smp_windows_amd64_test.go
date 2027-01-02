@@ -38,26 +38,39 @@ func TestLinuxBootsWithMultipleWHPVCPUs(t *testing.T) {
 	initrd := buildWHPSMPInitramfs(t)
 
 	const (
-		cpus   = 4
-		marker = "WHP_SMP_CPUS=0-3"
+		cpus       = 4
+		marker     = "WHP_SMP_CPUS=0-3"
+		bootMarker = "\nWHP_SMP_CPUS=0-3\n"
 	)
-	serial, err := BootInitramfsToMarkerWithFSAndNetAndCPUs(ctx, kernel, initrd, 512, cpus, true, marker, nil, nil)
+	serial, err := BootInitramfsToMarkerWithFSAndNetAndCPUs(ctx, kernel, initrd, 512, cpus, true, bootMarker, nil, nil)
 	if err != nil {
 		t.Fatalf("boot %d-vCPU VM: %v\nserial:\n%s", cpus, err, serial)
 	}
-	if line := findSMPSerialLine(serial); line != marker {
+	if line := findSMPSerialLine(serial, marker); line != marker {
 		t.Fatalf("online CPU marker = %q, want %q", line, marker)
 	}
 }
 
-func findSMPSerialLine(serial string) string {
+func findSMPSerialLine(serial, want string) string {
+	first := ""
 	for _, line := range strings.Split(serial, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "WHP_SMP_CPUS=") {
+		if line == want {
 			return line
 		}
+		if first == "" && strings.HasPrefix(line, "WHP_SMP_CPUS=") {
+			first = line
+		}
 	}
-	return ""
+	return first
+}
+
+func TestFindSMPSerialLineSkipsSplitLines(t *testing.T) {
+	const want = "WHP_SMP_CPUS=0-3"
+	sample := "WHP_SMP_CPUS=0[ 1.2] dmesg\nWHP_SMP_CPUS=0-3[ 1.3] dmesg\n\nWHP_SMP_CPUS=0-3\n"
+	if got := findSMPSerialLine(sample, want); got != want {
+		t.Fatalf("findSMPSerialLine() = %q, want %q", got, want)
+	}
 }
 
 func buildWHPSMPInitramfs(t *testing.T) []byte {
@@ -97,23 +110,30 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func main() {
 	if err := syscall.Mount("sysfs", "/sys", "sysfs", 0, ""); err != nil {
-		fmt.Printf("WHP_SMP_ERROR=mount-sysfs:%v\n", err)
+		fmt.Printf("\nWHP_SMP_ERROR=mount-sysfs:%v\n", err)
 		for {
 			_ = syscall.Pause()
 		}
 	}
 	online, err := os.ReadFile("/sys/devices/system/cpu/online")
 	if err != nil {
-		fmt.Printf("WHP_SMP_ERROR=read-online:%v\n", err)
+		fmt.Printf("\nWHP_SMP_ERROR=read-online:%v\n", err)
 		for {
 			_ = syscall.Pause()
 		}
 	}
-	fmt.Printf("WHP_SMP_CPUS=%s\n", strings.TrimSpace(string(online)))
+	marker := fmt.Sprintf("\nWHP_SMP_CPUS=%s\n", strings.TrimSpace(string(online)))
+	// Repeat emission briefly so interleaved kernel dmesg lines cannot
+	// permanently split the single marker line.
+	for i := 0; i < 10; i++ {
+		fmt.Print(marker)
+		time.Sleep(250 * time.Millisecond)
+	}
 	for {
 		_ = syscall.Pause()
 	}
