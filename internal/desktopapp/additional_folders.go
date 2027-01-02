@@ -93,7 +93,7 @@ func loadAdditionalFolders(dir string) (*additionalFolders, error) {
 			return other.Name == entry.Name || other.Path == entry.Path
 		})
 		if duplicate || len(folders.entries) == maxAdditionalFolders ||
-			entry.Name != additionalFolderName(entry.Name) || !filepath.IsAbs(entry.Path) {
+			entry.Name != safeFolderName(entry.Name) || !filepath.IsAbs(entry.Path) {
 			continue
 		}
 		folders.entries = append(folders.entries, entry)
@@ -101,18 +101,22 @@ func loadAdditionalFolders(dir string) (*additionalFolders, error) {
 	return folders, nil
 }
 
-// additionalFolderName turns a directory name into one safe guest path element
-// which does not need quoting in a shell.
+// additionalFolderName shortens a directory name into a safe guest path element.
 func additionalFolderName(base string) string {
+	if runes := []rune(base); len(runes) > 48 {
+		base = string(runes[:48])
+	}
+	return safeFolderName(base)
+}
+
+// safeFolderName returns one path element which needs no quoting in a shell.
+func safeFolderName(value string) string {
 	name := strings.Map(func(r rune) rune {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || r == '.' || r == '_' {
 			return r
 		}
 		return '-'
-	}, base)
-	if runes := []rune(name); len(runes) > 48 {
-		name = string(runes[:48])
-	}
+	}, value)
 	if name = strings.Trim(name, ".-"); name == "" {
 		return "folder"
 	}

@@ -6,6 +6,7 @@ import (
 	"image"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tinyrange/crumblecracker/internal/protocol"
@@ -70,6 +71,23 @@ func TestAdditionalFoldersGetDistinctPersistentGuestPaths(t *testing.T) {
 	shares, _ = reloaded.Boot()
 	if got := guestPaths(shares); len(got) != 1 || got[0] != "/mnt/host/My-Data-2" {
 		t.Fatalf("guest paths after removal = %v", got)
+	}
+}
+
+func TestAdditionalFoldersWithLongNamesSurviveReload(t *testing.T) {
+	folders := testFolders(t)
+	long := strings.Repeat("scan", 20)
+	for range 2 {
+		if err := folders.Add(namedDirectory(t, long), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloaded, err := loadAdditionalFolders(filepath.Dir(folders.file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shares, _ := reloaded.Boot(); len(shares) != 2 || shares[0].Mount == shares[1].Mount {
+		t.Fatalf("folders lost on reload: %v", guestPaths(shares))
 	}
 }
 
