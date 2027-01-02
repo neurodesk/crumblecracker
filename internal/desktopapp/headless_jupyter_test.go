@@ -144,11 +144,11 @@ func TestShareOverlapsPath(t *testing.T) {
 }
 
 func TestBuildHeadlessShareLinkScript(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX /bin/sh guest script test runs on Unix")
-	}
 	runScript := func(t *testing.T, script string) (string, int) {
 		t.Helper()
+		if runtime.GOOS != "linux" {
+			t.Skip("Linux guest script uses GNU ln -sT; execute on Linux hosts")
+		}
 		cmd := exec.Command("/bin/sh", "-c", script)
 		out, err := cmd.CombinedOutput()
 		if err == nil {
