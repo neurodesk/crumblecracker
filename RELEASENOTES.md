@@ -1,20 +1,20 @@
-# CrumbleCracker v0.11.2
+# CrumbleCracker v0.11.3
 
-Patch release following `v0.11.1` with Windows Hypervisor Platform (WHP)
-follow-up fixes and build restoration for Windows ARM64.
+Patch release following `v0.11.2` that fixes host storage visibility in
+headless NeurodeskAppX sessions.
 
-## Changes since v0.11.1
+## Changes since v0.11.2
 
-- **WHP command transcript exit/cancel hardening:** `waitForTranscriptCommand`
-  on Windows WHP now performs a final bounded transcript check before returning
-  session exit or cancellation errors, preventing a completed guest command from
-  being reported as failed when the VM exits or the context cancels in the same
-  scheduler turn.
-- **Restore `windows/arm64` WHP compilation:** Removed stale `whpPCSampler`
-  references so `internal/core/hv/whp`, `cmd/ndappx`, and `cmd/squadvm` compile
-  cleanly for `windows/arm64`.
-- **WHP SMP test stability:** Hardened `TestLinuxBootsWithMultipleWHPVCPUs`
-  serial marker matching against interleaved kernel log lines.
+- **Headless host storage & `/data` linking:** Headless sessions now expose the
+  primary host storage share (`/vmsh-neurodesktop-storage`) at both
+  `/neurodesktop-storage` and `/home/jovyan/neurodesktop-storage` (and link
+  `/data` into `/home/jovyan/data`) before Jupyter or Glass starts, without
+  relying on `mountpoint -q`.
+  - Existing non-empty persistent Linux/macOS `~/neurodesktop-storage`
+    directories are preserved safely (logged as `headless_storage_preserved`);
+    move any files you want to keep into your host storage folder and remove
+    the old in-VM `~/neurodesktop-storage` directory so the next launch links
+    it automatically.
 
 ## Downloads and upgrading
 

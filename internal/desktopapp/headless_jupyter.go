@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -25,15 +26,12 @@ func (d *headlessRuntimeDriver) Jupyter(id string) *headlessJupyterResult {
 	return &value
 }
 
-func (d *headlessRuntimeDriver) startJupyter(ctx context.Context, id string, port int, linkDataDir bool) error {
+func (d *headlessRuntimeDriver) startJupyter(ctx context.Context, id string, port int) error {
 	start := time.Now()
 	log := d.config.log
-	log.event("jupyter_start", "vm_id", id, "link_data", linkDataDir)
+	log.event("jupyter_start", "vm_id", id)
 	api := d.machine(id)
 	script := startNeurodesktopJupyter
-	if linkDataDir {
-		script = linkNeurodesktopDataDir + script
-	}
 	response, err := api.RunInContext(ctx, id, client.RunRequest{User: "root", Command: []string{"/bin/sh", "-eu", "-c", script}, TimeoutSeconds: 300})
 	log.event("jupyter_service", "vm_id", id, "exit_code", response.ExitCode, "cause", logCause(err))
 	if err != nil {
@@ -88,13 +86,121 @@ func (d *headlessRuntimeDriver) startJupyter(ctx context.Context, id string, por
 	return nil
 }
 
-// Expose a configured /data share inside Jupyter's home directory without
-// relying on guest mountpoint detection (shares are served through mountedFS).
-const linkNeurodesktopDataDir = `
-if [ -d /data ] && [ -d /home/jovyan ] && [ ! -e /home/jovyan/data ] && [ ! -L /home/jovyan/data ]; then
-	runuser -u jovyan -- ln -s /data /home/jovyan/data
+type headlessShareLinkOptions struct {
+	StorageSrc      string
+	StorageRoot     string
+	HomeDir         string
+	DataSrc         string
+	LinkStorageRoot bool
+	LinkStorageHome bool
+	LinkData        bool
+	UseRunuser      bool
+}
+
+// shareOverlapsPath reports whether any guest share is mounted at, above, or
+// below target (using POSIX path semantics). Used to avoid mutating or
+// replacing paths backed by a host share (which mountedFS does not report via
+// mountpoint -q).
+func shareOverlapsPath(shares []headlessShare, target string) bool {
+	target = path.Clean(target)
+	for _, share := range shares {
+		guest := path.Clean(share.GuestPath)
+		if guest == target ||
+			(guest != "/" && strings.HasPrefix(target, guest+"/")) ||
+			(target != "/" && strings.HasPrefix(guest, target+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// buildHeadlessShareLinkScript builds a POSIX /bin/sh script that exposes
+// mountedFS shares (/vmsh-neurodesktop-storage and /data) at standard
+// Neurodesktop paths without relying on kernel mountpoint detection.
+//
+// Paths are baked in as shell-quoted literals (no runtime env overrides).
+// Every step is best-effort and never deletes non-empty user directories:
+// an existing ~/neurodesktop-storage is replaced only if it is empty or
+// contains solely an empty non-symlink "containers" directory.
+func buildHeadlessShareLinkScript(opts headlessShareLinkOptions) string {
+	if !opts.LinkStorageRoot && !opts.LinkStorageHome && !opts.LinkData {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("set -u\n")
+	b.WriteString("rc=0\n")
+
+	if opts.LinkStorageRoot && opts.StorageSrc != "" && opts.StorageRoot != "" {
+		src := shellSingleQuote(opts.StorageSrc)
+		root := shellSingleQuote(opts.StorageRoot)
+		fmt.Fprintf(&b, `if [ -d %s ] && [ ! -L %s ] && ! mountpoint -q %s 2>/dev/null; then
+	if [ ! -e %s ]; then
+		ln -sT %s %s || rc=1
+	elif [ -d %s ] && [ -z "$(ls -A %s 2>/dev/null)" ]; then
+		(rmdir %s && ln -sT %s %s) || rc=1
+	fi
 fi
-`
+`, src, root, root, root, src, root, root, root, root, src, root)
+	}
+
+	if (opts.LinkStorageHome || opts.LinkData) && opts.HomeDir != "" {
+		var userBody strings.Builder
+		userBody.WriteString("set -u\nrc=0\n")
+		if opts.LinkStorageHome && opts.StorageSrc != "" {
+			src := shellSingleQuote(opts.StorageSrc)
+			homeStorage := shellSingleQuote(path.Join(opts.HomeDir, "neurodesktop-storage"))
+			fmt.Fprintf(&userBody, `if [ -d %s ] && [ ! -L %s ]; then
+	if [ ! -e %s ]; then
+		ln -sT %s %s || rc=1
+	elif [ -d %s ]; then
+		entries=$(ls -A %s 2>/dev/null)
+		if [ -z "$entries" ]; then
+			(rmdir %s && ln -sT %s %s) || rc=1
+		elif [ "$entries" = "containers" ] && [ -d %s/containers ] && [ ! -L %s/containers ] && [ -z "$(ls -A %s/containers 2>/dev/null)" ]; then
+			(rmdir %s/containers && rmdir %s && ln -sT %s %s) || rc=1
+		else
+			printf '%%s\n' 'home_storage=preserved_non_empty'
+		fi
+	fi
+fi
+`, src, homeStorage, homeStorage, src, homeStorage, homeStorage, homeStorage, homeStorage, src, homeStorage, homeStorage, homeStorage, homeStorage, homeStorage, homeStorage, src, homeStorage)
+		}
+		if opts.LinkData && opts.DataSrc != "" {
+			dataSrc := shellSingleQuote(opts.DataSrc)
+			homeData := shellSingleQuote(path.Join(opts.HomeDir, "data"))
+			fmt.Fprintf(&userBody, `if [ -d %s ] && [ ! -e %s ] && [ ! -L %s ]; then
+	ln -sT %s %s || rc=1
+fi
+`, dataSrc, homeData, homeData, dataSrc, homeData)
+		}
+		userBody.WriteString("exit $rc\n")
+
+		home := shellSingleQuote(opts.HomeDir)
+		quotedBody := shellSingleQuote(userBody.String())
+		if opts.UseRunuser {
+			fmt.Fprintf(&b, `if [ -d %s ]; then
+	if command -v runuser >/dev/null 2>&1 && id -u jovyan >/dev/null 2>&1; then
+		runuser -u jovyan -- /bin/sh -c %s || rc=1
+	else
+		/bin/sh -c %s || rc=1
+	fi
+fi
+`, home, quotedBody, quotedBody)
+		} else {
+			fmt.Fprintf(&b, `if [ -d %s ]; then
+	/bin/sh -c %s || rc=1
+fi
+`, home, quotedBody)
+		}
+	}
+
+	b.WriteString("exit $rc\n")
+	return b.String()
+}
 
 // The published Glass image starts this unit from its desktop launcher.
 // Supply the private state that the launcher normally prepares when running
