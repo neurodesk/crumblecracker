@@ -13,6 +13,7 @@ import (
 const (
 	mmioDeviceIDRNG = 4
 	rngQueue        = 0
+	rngChunkBytes   = 64 << 10
 )
 
 type RNG struct {
@@ -258,11 +259,7 @@ func (r *RNG) fillChainLocked(q *queue, head uint16) (uint32, error) {
 			return written, err
 		}
 		if desc.flags&descFWrite != 0 && desc.length > 0 {
-			buf := make([]byte, desc.length)
-			if _, err := io.ReadFull(r.Reader, buf); err != nil {
-				return written, fmt.Errorf("read random bytes: %w", err)
-			}
-			if err := r.mem.WriteIPA(desc.addr, buf); err != nil {
+			if err := r.fillBufferLocked(desc.addr, desc.length); err != nil {
 				return written, err
 			}
 			written += desc.length
@@ -273,6 +270,24 @@ func (r *RNG) fillChainLocked(q *queue, head uint16) (uint32, error) {
 		index = desc.next
 	}
 	return written, fmt.Errorf("virtio-rng descriptor chain loop")
+}
+
+// fillBufferLocked writes random bytes to a guest buffer in bounded chunks so
+// that the guest-chosen length does not size a host allocation.
+func (r *RNG) fillBufferLocked(addr uint64, length uint32) error {
+	buf := make([]byte, min(length, rngChunkBytes))
+	for length > 0 {
+		chunk := buf[:min(length, uint32(len(buf)))]
+		if _, err := io.ReadFull(r.Reader, chunk); err != nil {
+			return fmt.Errorf("read random bytes: %w", err)
+		}
+		if err := r.mem.WriteIPA(addr, chunk); err != nil {
+			return err
+		}
+		addr += uint64(len(chunk))
+		length -= uint32(len(chunk))
+	}
+	return nil
 }
 
 func (r *RNG) readDescriptorLocked(q *queue, index uint16) (descriptor, error) {

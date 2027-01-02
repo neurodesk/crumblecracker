@@ -3,8 +3,10 @@ package desktopapp
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -40,6 +42,32 @@ func TestLatestSquadVMReleaseSelectsCompatibleNewerAsset(t *testing.T) {
 	}
 	if update.Version != "v0.7.0" || update.DownloadURL != server.URL+"/linux" || update.Size != 1234 {
 		t.Fatalf("update = %+v", update)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestReleaseUpdateCheckQueriesProductRepository(t *testing.T) {
+	var requested string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requested = r.URL.String()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"tag_name":"v0.7.0"}`)),
+			Request:    r,
+		}, nil
+	})}
+
+	if _, err := checkLatestRelease(context.Background(), client, latestReleaseURL, "v0.6.1", "linux", "amd64"); err != nil {
+		t.Fatal(err)
+	}
+	const want = "https://api.github.com/repos/neurodesk/crumblecracker/releases/latest"
+	if requested != want {
+		t.Fatalf("release request = %q, want %q", requested, want)
 	}
 }
 
@@ -127,7 +155,7 @@ func TestNewerSquadVMReleaseUsesSemanticVersionOrder(t *testing.T) {
 }
 
 func TestReleaseUpdateApplyOpensSelectedAsset(t *testing.T) {
-	const downloadURL = "https://github.com/tinyrange/crumblecracker/releases/download/v0.7.0/SquadVM_v0.7.0_linux_amd64"
+	const downloadURL = "https://github.com/neurodesk/crumblecracker/releases/download/v0.7.0/SquadVM_v0.7.0_linux_amd64"
 	viewer := &displayViewer{
 		preflight: startupPreflight{
 			ReleaseUpdate: &releaseUpdate{
