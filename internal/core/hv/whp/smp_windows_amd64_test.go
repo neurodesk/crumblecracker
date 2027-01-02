@@ -40,7 +40,7 @@ func TestLinuxBootsWithMultipleWHPVCPUs(t *testing.T) {
 	const (
 		cpus       = 4
 		marker     = "WHP_SMP_CPUS=0-3"
-		bootMarker = "\nWHP_SMP_CPUS=0-3\r\n"
+		bootMarker = "\nWHP_SMP_CPUS=0-3\n"
 	)
 	serial, err := BootInitramfsToMarkerWithFSAndNetAndCPUs(ctx, kernel, initrd, 512, cpus, true, bootMarker, nil, nil)
 	if err != nil {
@@ -67,7 +67,7 @@ func findSMPSerialLine(serial, want string) string {
 
 func TestFindSMPSerialLineSkipsSplitLines(t *testing.T) {
 	const want = "WHP_SMP_CPUS=0-3"
-	sample := "WHP_SMP_CPUS=0[ 1.2] dmesg\r\nWHP_SMP_CPUS=0-3[ 1.3] dmesg\r\n\r\nWHP_SMP_CPUS=0-3\r\n"
+	sample := "WHP_SMP_CPUS=0[ 1.2] dmesg\nWHP_SMP_CPUS=0-3[ 1.3] dmesg\n\nWHP_SMP_CPUS=0-3\n"
 	if got := findSMPSerialLine(sample, want); got != want {
 		t.Fatalf("findSMPSerialLine() = %q, want %q", got, want)
 	}
