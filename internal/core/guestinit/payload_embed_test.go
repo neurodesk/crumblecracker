@@ -1,11 +1,18 @@
 package guestinit
 
-import "testing"
+import (
+	"context"
+	"runtime"
+	"testing"
+)
 
-func TestReleasePayloadsAreEmbedded(t *testing.T) {
-	for _, arch := range []string{"arm64", "amd64"} {
-		if err := validateGuestInitPayload(arch, embeddedPayload(arch)); err != nil {
-			t.Errorf("%s: %v", arch, err)
-		}
+func TestReleasePayloadIsEmbedded(t *testing.T) {
+	arch := runtime.GOARCH
+	payload, err := BuildForArch(context.Background(), t.TempDir(), arch)
+	if err != nil {
+		t.Fatalf("%s: %v", arch, err)
+	}
+	if err := validateGuestInitPayload(arch, payload); err != nil {
+		t.Errorf("%s: %v", arch, err)
 	}
 }

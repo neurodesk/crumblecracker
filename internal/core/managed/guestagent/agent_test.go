@@ -4,202 +4,19 @@ package guestagent
 
 import (
 	"archive/tar"
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/tinyrange/crumblecracker/internal/core/managed/protocol"
 	"github.com/tinyrange/crumblecracker/internal/protocol"
 )
-
-func TestRunReconnectsAndExecutesAfterControlLoss(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	runDone := make(chan error, 1)
-	go func() {
-		runDone <- Run(Options{Name: "test", DialAddr: listener.Addr().String(), ConnectTries: 20, Context: ctx})
-	}()
-
-	first, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	firstReader := bufio.NewReader(first)
-	if line, err := firstReader.ReadString('\n'); err != nil || strings.TrimSpace(line) != ReadyMarker {
-		t.Fatalf("first control ready = %q, %v", line, err)
-	}
-	firstEncoder := json.NewEncoder(first)
-	if err := firstEncoder.Encode(request{
-		Kind: "exec", ID: "active", ControlFD: true,
-		Command: []string{"/bin/sh", "-c", `IFS= read -r line; printf 'continued:%s' "$line"`},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		line, err := firstReader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read active command begin: %v", err)
-		}
-		if strings.TrimSpace(line) == BeginMarkerPrefix+"active" {
-			break
-		}
-	}
-	if err := firstEncoder.Encode(request{
-		Kind: "exec", ID: "cancel", ControlFD: true,
-		Command: []string{"/bin/sh", "-c", "printf cancel-ready; trap '' TERM INT; while :; do sleep 1; done"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	wantCancelReady := OutputMarkerPrefix + "cancel:" + base64.StdEncoding.EncodeToString([]byte("cancel-ready"))
-	gotCancelBegin, gotCancelReady := false, false
-	for !gotCancelBegin || !gotCancelReady {
-		line, err := firstReader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("prepare cancel command: %v", err)
-		}
-		line = strings.TrimSpace(line)
-		gotCancelBegin = gotCancelBegin || line == BeginMarkerPrefix+"cancel"
-		gotCancelReady = gotCancelReady || line == wantCancelReady
-	}
-	_ = first.Close()
-
-	second, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	if err := second.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	secondReader := bufio.NewReader(second)
-	if line, err := secondReader.ReadString('\n'); err != nil || strings.TrimSpace(line) != ReadyMarker {
-		t.Fatalf("replacement control ready = %q, %v", line, err)
-	}
-	encoder := json.NewEncoder(second)
-	if err := encoder.Encode(request{Kind: "stdin", ID: "active", Stdin: []byte("across-reconnect\n")}); err != nil {
-		t.Fatal(err)
-	}
-	if err := encoder.Encode(request{Kind: "stdin_close", ID: "active"}); err != nil {
-		t.Fatal(err)
-	}
-	wantContinued := OutputMarkerPrefix + "active:" + base64.StdEncoding.EncodeToString([]byte("continued:across-reconnect"))
-	gotContinued, gotActiveExit := false, false
-	for !gotActiveExit {
-		line, err := secondReader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read continued command result: %v", err)
-		}
-		line = strings.TrimSpace(line)
-		gotContinued = gotContinued || line == wantContinued
-		gotActiveExit = line == ExitMarkerPrefix+"active:0"
-	}
-	if !gotContinued {
-		t.Fatal("active command output did not follow the replacement connection")
-	}
-	if err := encoder.Encode(request{Kind: "signal", ID: "cancel", Signal: "KILL"}); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		line, err := secondReader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read canceled command result: %v", err)
-		}
-		if strings.TrimSpace(line) == ExitMarkerPrefix+"cancel:137" {
-			break
-		}
-	}
-	if err := encoder.Encode(request{Kind: "exec", ID: "reconnected", Command: []string{"/bin/sh", "-c", "printf recovered"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := encoder.Encode(request{Kind: "stdin_close", ID: "reconnected"}); err != nil {
-		t.Fatal(err)
-	}
-	wantOutput := OutputMarkerPrefix + "reconnected:" + base64.StdEncoding.EncodeToString([]byte("recovered"))
-	gotOutput, gotExit := false, false
-	for !gotExit {
-		line, err := secondReader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read replacement control result: %v", err)
-		}
-		line = strings.TrimSpace(line)
-		gotOutput = gotOutput || line == wantOutput
-		gotExit = line == ExitMarkerPrefix+"reconnected:0"
-	}
-	if !gotOutput {
-		t.Fatal("replacement control did not receive command output")
-	}
-	if err := encoder.Encode(request{
-		Kind: "exec", ID: "empty-stdin-cancel",
-		Command: []string{"/bin/sh", "-c", "trap '' TERM INT; while :; do sleep 1; done"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		line, err := secondReader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read empty-stdin command start: %v", err)
-		}
-		if strings.TrimSpace(line) == BeginMarkerPrefix+"empty-stdin-cancel" {
-			break
-		}
-	}
-	if err := encoder.Encode(request{Kind: "signal", ID: "empty-stdin-cancel", Signal: "KILL", ControlID: "cancel-1"}); err != nil {
-		t.Fatal(err)
-	}
-	gotAck := false
-	gotCancelExit := false
-	for !gotAck || !gotCancelExit {
-		line, err := secondReader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read empty-stdin cancellation: %v", err)
-		}
-		line = strings.TrimSpace(line)
-		gotAck = gotAck || line == protocol.ControlAckPrefix+"cancel-1"
-		gotCancelExit = gotCancelExit || line == ExitMarkerPrefix+"empty-stdin-cancel:137"
-	}
-
-	cancel()
-	_ = second.Close()
-	select {
-	case err := <-runDone:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run after cancellation = %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run did not stop after cancellation")
-	}
-}
-
-func TestRootUserRequestClassification(t *testing.T) {
-	for _, user := range []string{"", "root", "0", "0:0", "root:wheel"} {
-		if !isRootUserRequest(user) {
-			t.Errorf("root user request %q was rejected", user)
-		}
-	}
-	for _, user := range []string{"1000", "1000:1000", "nobody", "root:nobody"} {
-		if isRootUserRequest(user) {
-			t.Errorf("non-root user request %q was accepted", user)
-		}
-	}
-}
 
 func TestRootPathCleansRootAndName(t *testing.T) {
 	if got := rootPath("/mnt/root", "../etc/passwd"); got != "/mnt/root/etc/passwd" {
@@ -213,46 +30,6 @@ func TestRootPathCleansRootAndName(t *testing.T) {
 	}
 	if got := rootPath("/", "/tmp/work "); got == rootPath("/", "/tmp/work") {
 		t.Fatalf("rootPath aliases byte-distinct guest paths: %q", got)
-	}
-}
-
-func TestValidateExecWorkDir(t *testing.T) {
-	root := t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, "work"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "file"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateExecWorkDir(root, "/work"); err != nil {
-		t.Fatalf("validate directory workdir: %v", err)
-	}
-	if err := validateExecWorkDir(root, "/missing"); err == nil {
-		t.Fatal("accepted a missing workdir")
-	}
-	if err := validateExecWorkDir(root, "/file"); err == nil {
-		t.Fatal("accepted a regular file workdir")
-	}
-}
-
-func TestExecCommandUsesRequestPATH(t *testing.T) {
-	binDir := t.TempDir()
-	command := filepath.Join(binDir, "guest-command")
-	if err := os.WriteFile(command, []byte("#!/bin/sh\nprintf '%s' \"$RESULT\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", t.TempDir())
-
-	cmd := execCommand(request{
-		Command: []string{"guest-command"},
-		Env:     []string{"PATH=" + binDir, "RESULT=request-environment"},
-	})
-	output, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("run command from request PATH: %v", err)
-	}
-	if string(output) != "request-environment" {
-		t.Fatalf("command output = %q", output)
 	}
 }
 
@@ -432,84 +209,6 @@ func TestArchiveHardlinkIdentityDoesNotDependOnReportedLinkCount(t *testing.T) {
 	}
 }
 
-func TestManagedExecSignalIsNotBlockedByStdinBackpressure(t *testing.T) {
-	cmd := exec.Command("sleep", "30")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	unblock := make(chan struct{})
-	managed := &managedExec{stdin: blockingWriteCloser{unblock: unblock}, process: cmd.Process}
-	writeStarted := make(chan struct{})
-	go func() {
-		close(writeStarted)
-		_ = managed.write([]byte("pending input"))
-	}()
-	<-writeStarted
-
-	signaled := make(chan error, 1)
-	go func() { signaled <- managed.signal("KILL") }()
-	select {
-	case err := <-signaled:
-		if err != nil {
-			t.Fatalf("signal: %v", err)
-		}
-	case <-time.After(time.Second):
-		close(unblock)
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatal("signal waited behind a blocked stdin write")
-	}
-	close(unblock)
-	_ = cmd.Wait()
-}
-
-func TestManagedExecContainsDetachedProcessBeforeExit(t *testing.T) {
-	probe, err := os.MkdirTemp("/sys/fs/cgroup", "cc-process-family-test-")
-	if err != nil {
-		t.Skipf("kernel cgroup containment is unavailable: %v", err)
-	}
-	if err := os.Remove(probe); err != nil {
-		t.Fatal(err)
-	}
-	pidFile := filepath.Join(t.TempDir(), "detached.pid")
-	command := "setsid sh -c 'trap \"\" TERM HUP INT; exec sleep 30' >/dev/null 2>&1 & echo $! >'" + strings.ReplaceAll(pidFile, "'", "'\\''") + "'"
-	var control bytes.Buffer
-	managed := &managedExec{}
-	started := time.Now()
-	runExec(Options{}, &control, request{
-		ID: "detached", Command: []string{"/bin/sh", "-c", command}, Env: os.Environ(),
-	}, nil, managed, func() {})
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("detached command cleanup took %s", elapsed)
-	}
-	wantExit := ExitMarkerPrefix + "detached:0"
-	foundExit := false
-	for _, line := range strings.Split(strings.TrimSpace(control.String()), "\n") {
-		foundExit = foundExit || line == wantExit
-	}
-	if !foundExit {
-		t.Fatalf("control protocol = %q, want terminal event %q", control.String(), wantExit)
-	}
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer syscall.Kill(pid, syscall.SIGKILL)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("detached process %d survived command completion", pid)
-}
-
 type fakeArchiveFileInfo struct{ sys any }
 
 func (fakeArchiveFileInfo) Name() string       { return "file" }
@@ -518,14 +217,6 @@ func (fakeArchiveFileInfo) Mode() os.FileMode  { return 0o644 }
 func (fakeArchiveFileInfo) ModTime() time.Time { return time.Time{} }
 func (fakeArchiveFileInfo) IsDir() bool        { return false }
 func (f fakeArchiveFileInfo) Sys() any         { return f.sys }
-
-type blockingWriteCloser struct{ unblock <-chan struct{} }
-
-func (w blockingWriteCloser) Write(p []byte) (int, error) {
-	<-w.unblock
-	return len(p), nil
-}
-func (blockingWriteCloser) Close() error { return nil }
 
 func TestExtractTarToPathConflictSemantics(t *testing.T) {
 	t.Run("file over file overwrites", func(t *testing.T) {

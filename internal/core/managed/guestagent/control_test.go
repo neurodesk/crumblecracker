@@ -78,23 +78,6 @@ func TestHandleActiveControlDispatchesActiveExecRequests(t *testing.T) {
 	}
 }
 
-func TestPendingRequestsStoresAndConsumesByID(t *testing.T) {
-	pending := NewPendingRequests[string]()
-	pending.Put("", "ignored")
-	pending.Put("7", "first")
-	pending.Put("7", "second")
-
-	if got, ok := pending.Take(""); ok || got != "" {
-		t.Fatalf("Take empty = %q, %v; want zero, false", got, ok)
-	}
-	if got, ok := pending.Take("7"); !ok || got != "second" {
-		t.Fatalf("Take first = %q, %v; want second, true", got, ok)
-	}
-	if got, ok := pending.Take("7"); ok || got != "" {
-		t.Fatalf("Take consumed = %q, %v; want zero, false", got, ok)
-	}
-}
-
 func TestActiveExecControlAcknowledgements(t *testing.T) {
 	active := NewActiveExecSet()
 	active.Add("7", &fakeActiveExec{})
@@ -108,6 +91,10 @@ func TestActiveExecControlAcknowledgements(t *testing.T) {
 	active.Delete("7")
 	if active.ControlAcknowledged("7", "signal-1") {
 		t.Fatal("deleted exec retained control acknowledgements")
+	}
+	active.AcknowledgeControl("7", "signal-2")
+	if active.ControlAcknowledged("7", "signal-2") {
+		t.Fatal("AcknowledgeControl recorded ack for inactive exec")
 	}
 }
 

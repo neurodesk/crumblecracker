@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tinyrange/crumblecracker/internal/core/managed/guestagent"
+	"github.com/tinyrange/crumblecracker/internal/core/managed/protocol"
 )
 
 func TestConfigurePackageManagersDoesNotDisableAptPipelining(t *testing.T) {
@@ -864,12 +866,271 @@ func TestHandleInitControlRequest(t *testing.T) {
 	}
 }
 
+func TestHandleInitControlRequestAcknowledgesSignalOnce(t *testing.T) {
+	var control bytes.Buffer
+	active := guestagent.NewActiveExecSet()
+	fake := &fakeInitActiveExec{}
+	active.Add("7", fake)
+
+	req := execRequest{Kind: "signal", ID: "7", Signal: "TERM", ControlID: "7-1"}
+	if !handleInitControlRequest(config{}, &control, active, req) {
+		t.Fatal("signal request was not handled")
+	}
+	if fake.signal != "TERM" || fake.signalCalls != 1 {
+		t.Fatalf("signal = %q calls=%d, want TERM/1", fake.signal, fake.signalCalls)
+	}
+	wantAck := protocol.ControlAckPrefix + "7-1\n"
+	if control.String() != wantAck {
+		t.Fatalf("control = %q, want %q", control.String(), wantAck)
+	}
+
+	// Duplicate delivery of the same ControlID re-emits the ack without re-signaling.
+	control.Reset()
+	if !handleInitControlRequest(config{}, &control, active, req) {
+		t.Fatal("duplicate signal request was not handled")
+	}
+	if fake.signalCalls != 1 {
+		t.Fatalf("duplicate control_id delivered signal %d times, want 1", fake.signalCalls)
+	}
+	if control.String() != wantAck {
+		t.Fatalf("duplicate ack control = %q, want %q", control.String(), wantAck)
+	}
+
+	// Unknown exec ID and invalid signal must not be acknowledged.
+	control.Reset()
+	handleInitControlRequest(config{}, &control, active, execRequest{Kind: "signal", ID: "missing", Signal: "TERM", ControlID: "missing-1"})
+	if control.Len() != 0 {
+		t.Fatalf("unknown exec produced ack %q", control.String())
+	}
+	fake.signalErr = errors.New("unsupported signal")
+	handleInitControlRequest(config{}, &control, active, execRequest{Kind: "signal", ID: "7", Signal: "BOGUS", ControlID: "7-2"})
+	if control.Len() != 0 {
+		t.Fatalf("failed signal produced ack %q", control.String())
+	}
+}
+
+func TestManagedExecSignalIsNotBlockedByStdinBackpressure(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	unblock := make(chan struct{})
+	writeStarted := make(chan struct{})
+	managed := &managedExec{stdin: blockingInitWriteCloser{started: writeStarted, unblock: unblock}}
+	managed.setProcess(cmd.Process, true, nil)
+
+	go func() {
+		_ = managed.writeStdin([]byte("pending input"))
+	}()
+	<-writeStarted
+
+	signaled := make(chan error, 1)
+	go func() { signaled <- managed.signal("KILL") }()
+	select {
+	case err := <-signaled:
+		if err != nil {
+			close(unblock)
+			_ = cmd.Wait()
+			t.Fatalf("signal: %v", err)
+		}
+	case <-time.After(time.Second):
+		close(unblock)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("signal waited behind a blocked stdin write")
+	}
+	close(unblock)
+	_ = cmd.Wait()
+}
+
+func TestControlLoopSignalIsNotBlockedByFullStdinPipe(t *testing.T) {
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinR.Close()
+
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		_ = stdinW.Close()
+		t.Fatal(err)
+	}
+
+	managed := newAsyncManagedExec(stdinW)
+	managed.setProcess(cmd.Process, true, nil)
+	active := guestagent.NewActiveExecSet()
+	active.Add("9", managed)
+
+	var control bytes.Buffer
+	chunk := bytes.Repeat([]byte("x"), 32<<10)
+	done := make(chan struct{})
+	go func() {
+		// Exceed Linux's default 64 KiB pipe buffer with no reader draining stdinR.
+		for i := 0; i < 8; i++ {
+			handleInitControlRequest(config{}, &control, active, execRequest{Kind: "stdin", ID: "9", Stdin: chunk})
+		}
+		handleInitControlRequest(config{}, &control, active, execRequest{Kind: "signal", ID: "9", Signal: "KILL", ControlID: "9-1"})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		_ = managed.forceCloseStdin()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("control loop blocked on full stdin pipe before delivering signal")
+	}
+	_ = cmd.Wait()
+	wantAck := protocol.ControlAckPrefix + "9-1\n"
+	if control.String() != wantAck {
+		t.Fatalf("control = %q, want %q", control.String(), wantAck)
+	}
+}
+
+func TestManagedExecAsyncStdinPreservesOrderAndEOF(t *testing.T) {
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinR.Close()
+
+	managed := newAsyncManagedExec(stdinW)
+	for _, chunk := range []string{"alpha-", "beta\n", "gamma"} {
+		if err := managed.writeStdin([]byte(chunk)); err != nil {
+			t.Fatalf("writeStdin(%q): %v", chunk, err)
+		}
+	}
+	if err := managed.closeStdin(); err != nil {
+		t.Fatalf("closeStdin: %v", err)
+	}
+	got, err := io.ReadAll(stdinR)
+	if err != nil {
+		t.Fatalf("read stdin pipe: %v", err)
+	}
+	if string(got) != "alpha-beta\ngamma" {
+		t.Fatalf("stdin bytes = %q, want %q", string(got), "alpha-beta\ngamma")
+	}
+}
+
+func TestManagedExecPendingSignalDeliveredOnSetProcess(t *testing.T) {
+	managed := &managedExec{acceptSignals: true}
+	if err := managed.signal("TERM"); err != nil {
+		t.Fatalf("TERM before setProcess: %v", err)
+	}
+	if err := managed.signal("WINCH"); err != nil {
+		t.Fatalf("WINCH before setProcess: %v", err)
+	}
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	managed.setProcess(cmd.Process, true, nil)
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("pending TERM was overwritten by WINCH or not delivered when process started")
+	}
+}
+
+func TestNonProcessExecRejectsSignalWithoutAck(t *testing.T) {
+	stdinR, stdinW := io.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+
+	managed := &managedExec{stdin: stdinW}
+	active := guestagent.NewActiveExecSet()
+	active.Add("extract-1", managed)
+
+	var control bytes.Buffer
+	handleInitControlRequest(config{}, &control, active, execRequest{
+		Kind:      "signal",
+		ID:        "extract-1",
+		Signal:    "KILL",
+		ControlID: "extract-1-1",
+	})
+	if control.Len() != 0 {
+		t.Fatalf("non-process exec produced signal ack %q", control.String())
+	}
+}
+
+func TestManagedExecAsyncStdinBoundsQueueAndWakesOnForceClose(t *testing.T) {
+	unblock := make(chan struct{})
+	writeStarted := make(chan struct{})
+	managed := newAsyncManagedExec(blockingInitWriteCloser{started: writeStarted, unblock: unblock})
+	managed.stdinQueueLimit = 1024
+
+	// First chunk starts pumpStdin and blocks inside Write.
+	if err := managed.writeStdin(bytes.Repeat([]byte("a"), 512)); err != nil {
+		t.Fatalf("first writeStdin: %v", err)
+	}
+	<-writeStarted
+
+	// Fill the remaining queue capacity without blocking.
+	if err := managed.writeStdin(bytes.Repeat([]byte("b"), 1024)); err != nil {
+		t.Fatalf("second writeStdin: %v", err)
+	}
+
+	// Next write exceeds the cap and must block until forceCloseStdin wakes it.
+	blockedErr := make(chan error, 1)
+	go func() {
+		blockedErr <- managed.writeStdin(bytes.Repeat([]byte("c"), 512))
+	}()
+	select {
+	case err := <-blockedErr:
+		close(unblock)
+		t.Fatalf("writeStdin above queue cap returned early: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	_ = managed.forceCloseStdin()
+	select {
+	case err := <-blockedErr:
+		if err == nil {
+			close(unblock)
+			t.Fatal("blocked writeStdin succeeded after forceCloseStdin, want error")
+		}
+	case <-time.After(time.Second):
+		close(unblock)
+		t.Fatal("blocked writeStdin did not wake on forceCloseStdin")
+	}
+	close(unblock)
+}
+
+type blockingInitWriteCloser struct {
+	started chan struct{}
+	unblock <-chan struct{}
+}
+
+func (w blockingInitWriteCloser) Write(p []byte) (int, error) {
+	if w.started != nil {
+		select {
+		case <-w.started:
+		default:
+			close(w.started)
+		}
+	}
+	<-w.unblock
+	return len(p), nil
+}
+
+func (blockingInitWriteCloser) Close() error { return nil }
+
 type fakeInitActiveExec struct {
-	stdin  string
-	closed bool
-	signal string
-	cols   int
-	rows   int
+	stdin       string
+	closed      bool
+	signal      string
+	signalCalls int
+	signalErr   error
+	cols        int
+	rows        int
 }
 
 func (f *fakeInitActiveExec) WriteStdin(data []byte) error {
@@ -884,7 +1145,8 @@ func (f *fakeInitActiveExec) CloseStdin() error {
 
 func (f *fakeInitActiveExec) Signal(name string) error {
 	f.signal = name
-	return nil
+	f.signalCalls++
+	return f.signalErr
 }
 
 func (f *fakeInitActiveExec) Resize(cols, rows int) error {

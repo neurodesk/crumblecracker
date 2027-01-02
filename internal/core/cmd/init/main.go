@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +25,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/tinyrange/crumblecracker/internal/core/managed/capturerelay"
 	"github.com/tinyrange/crumblecracker/internal/core/managed/guestagent"
 	"github.com/tinyrange/crumblecracker/internal/core/managed/protocol"
 	"github.com/tinyrange/crumblecracker/internal/protocol"
@@ -40,7 +40,6 @@ const fatalBootMarker = "ccx3-init-fatal: "
 const execPivotMode = "--ccx3-exec-pivot"
 const archiveMode = "--ccx3-fs-archive"
 const extractMode = "--ccx3-fs-extract"
-const captureRelayMode = "--ccx3-capture-relay"
 
 var credentialSetupMu sync.Mutex
 
@@ -71,6 +70,7 @@ const systemdReadyTimeout = 30 * time.Second
 // thousands of sidecar frames for ordinary file transfers and can overflow a
 // bounded transport queue even while its consumer is making progress.
 const execProtocolChunkSize = 32 << 10
+const managedExecMaxStdinQueueBytes = 4 << 20
 const defaultVsockConnectTimeout = 5 * time.Second
 const stage2VsockConnectAttemptTimeout = 500 * time.Millisecond
 const managedExecGroupTerminateGrace = 500 * time.Millisecond
@@ -215,48 +215,183 @@ type systemdCommandGate struct {
 }
 
 type managedExec struct {
-	stdinMu sync.Mutex
-	stdin   io.WriteCloser
-	pty     *os.File
-	process *os.Process
-	family  *guestagent.ProcessFamily
-	group   bool
-	start   time.Time
+	stdinMu          sync.Mutex
+	stdinWriteMu     sync.Mutex
+	stdin            io.WriteCloser
+	asyncStdin       bool
+	stdinQueue       [][]byte
+	stdinQueuedBytes int
+	stdinQueueLimit  int
+	stdinClosing     bool
+	stdinPumping     bool
+	stdinCond        *sync.Cond
+
+	processMu      sync.Mutex
+	acceptSignals  bool
+	pty            *os.File
+	process        *os.Process
+	family         *guestagent.ProcessFamily
+	group          bool
+	pendingSignals []syscall.Signal
+	start          time.Time
+}
+
+func newAsyncManagedExec(stdin io.WriteCloser) *managedExec {
+	m := &managedExec{
+		stdin:         stdin,
+		asyncStdin:    true,
+		acceptSignals: true,
+		start:         time.Now(),
+	}
+	m.stdinCond = sync.NewCond(&m.stdinMu)
+	return m
 }
 
 func (m *managedExec) writeStdin(data []byte) error {
+	if m.asyncStdin {
+		m.stdinMu.Lock()
+		if m.stdinCond == nil {
+			m.stdinCond = sync.NewCond(&m.stdinMu)
+		}
+		limit := m.stdinQueueLimit
+		if limit <= 0 {
+			limit = managedExecMaxStdinQueueBytes
+		}
+		for m.stdinQueuedBytes > 0 && m.stdinQueuedBytes+len(data) > limit && !m.stdinClosing && m.stdin != nil {
+			m.stdinCond.Wait()
+		}
+		if m.stdin == nil || m.stdinClosing {
+			m.stdinMu.Unlock()
+			return fmt.Errorf("stdin is closed")
+		}
+		m.stdinQueue = append(m.stdinQueue, append([]byte(nil), data...))
+		m.stdinQueuedBytes += len(data)
+		if !m.stdinPumping {
+			m.stdinPumping = true
+			go m.pumpStdin()
+		}
+		m.stdinCond.Broadcast()
+		m.stdinMu.Unlock()
+		return nil
+	}
+	m.stdinWriteMu.Lock()
+	defer m.stdinWriteMu.Unlock()
 	m.stdinMu.Lock()
-	defer m.stdinMu.Unlock()
-	if m.stdin == nil {
+	stdin := m.stdin
+	m.stdinMu.Unlock()
+	if stdin == nil {
 		return fmt.Errorf("stdin is closed")
 	}
-	_, err := m.stdin.Write(data)
+	_, err := stdin.Write(data)
 	return err
+}
+
+func (m *managedExec) pumpStdin() {
+	defer func() {
+		m.stdinMu.Lock()
+		m.stdinPumping = false
+		if m.stdinCond != nil {
+			m.stdinCond.Broadcast()
+		}
+		m.stdinMu.Unlock()
+	}()
+	for {
+		m.stdinMu.Lock()
+		for len(m.stdinQueue) == 0 && !m.stdinClosing && m.stdin != nil {
+			m.stdinCond.Wait()
+		}
+		if m.stdin == nil {
+			m.stdinQueue = nil
+			m.stdinQueuedBytes = 0
+			m.stdinMu.Unlock()
+			return
+		}
+		if len(m.stdinQueue) == 0 {
+			w := m.stdin
+			m.stdin = nil
+			m.stdinMu.Unlock()
+			_ = w.Close()
+			return
+		}
+		chunk := m.stdinQueue[0]
+		m.stdinQueue[0] = nil
+		m.stdinQueue = m.stdinQueue[1:]
+		m.stdinQueuedBytes -= len(chunk)
+		if len(m.stdinQueue) == 0 {
+			m.stdinQueue = nil
+			m.stdinQueuedBytes = 0
+		}
+		if m.stdinCond != nil {
+			m.stdinCond.Broadcast()
+		}
+		w := m.stdin
+		m.stdinMu.Unlock()
+
+		if _, err := w.Write(chunk); err != nil {
+			_ = m.forceCloseStdin()
+			return
+		}
+	}
 }
 
 func (m *managedExec) closeStdin() error {
 	m.stdinMu.Lock()
-	defer m.stdinMu.Unlock()
-	if m.stdin == nil {
+	if m.asyncStdin {
+		m.stdinClosing = true
+		if m.stdinPumping {
+			if m.stdinCond != nil {
+				m.stdinCond.Broadcast()
+			}
+			m.stdinMu.Unlock()
+			return nil
+		}
+	}
+	w := m.stdin
+	m.stdin = nil
+	m.stdinMu.Unlock()
+	if w == nil {
 		return nil
 	}
-	err := m.stdin.Close()
+	return w.Close()
+}
+
+func (m *managedExec) forceCloseStdin() error {
+	m.stdinMu.Lock()
+	m.stdinClosing = true
+	m.stdinQueue = nil
+	m.stdinQueuedBytes = 0
+	w := m.stdin
 	m.stdin = nil
-	return err
+	if m.stdinCond != nil {
+		m.stdinCond.Broadcast()
+	}
+	m.stdinMu.Unlock()
+	if w == nil {
+		return nil
+	}
+	if cw, ok := w.(interface{ CloseWithError(error) error }); ok {
+		return cw.CloseWithError(errors.New("stdin aborted"))
+	}
+	return w.Close()
 }
 
 func (m *managedExec) setProcess(proc *os.Process, group bool, family *guestagent.ProcessFamily) {
-	m.stdinMu.Lock()
-	defer m.stdinMu.Unlock()
+	m.processMu.Lock()
 	m.process = proc
 	m.family = family
 	m.group = group
+	pending := m.pendingSignals
+	m.pendingSignals = nil
+	m.processMu.Unlock()
+	for _, sig := range pending {
+		_ = deliverManagedExecSignal(proc, group, family, sig)
+	}
 }
 
 func (m *managedExec) setPTY(pty *os.File) {
-	m.stdinMu.Lock()
-	defer m.stdinMu.Unlock()
+	m.processMu.Lock()
 	m.pty = pty
+	m.processMu.Unlock()
 }
 
 func (m *managedExec) signal(name string) error {
@@ -264,32 +399,45 @@ func (m *managedExec) signal(name string) error {
 	if err != nil {
 		return err
 	}
-	m.stdinMu.Lock()
-	defer m.stdinMu.Unlock()
-	if m.process == nil {
-		return fmt.Errorf("process is not started")
-	}
+	m.processMu.Lock()
 	process := m.process
 	family := m.family
+	group := m.group
+	if process == nil {
+		if !m.acceptSignals {
+			m.processMu.Unlock()
+			return fmt.Errorf("exec does not accept signals")
+		}
+		if !slices.Contains(m.pendingSignals, sig) {
+			m.pendingSignals = append(m.pendingSignals, sig)
+		}
+		m.processMu.Unlock()
+		if sig == syscall.SIGKILL {
+			_ = m.forceCloseStdin()
+		}
+		return nil
+	}
+	m.processMu.Unlock()
+	if sig == syscall.SIGKILL {
+		_ = m.forceCloseStdin()
+	}
+	return deliverManagedExecSignal(process, group, family, sig)
+}
+
+func deliverManagedExecSignal(process *os.Process, group bool, family *guestagent.ProcessFamily, sig syscall.Signal) error {
 	if family != nil {
 		_ = family.Signal(sig)
 	}
-	if m.group && process.Pid > 0 {
+	if group && process.Pid > 0 {
 		err := syscall.Kill(-process.Pid, sig)
-		if err == nil {
-			if family != nil {
-				return family.Signal(sig)
-			}
-			return nil
-		}
-		if errors.Is(err, syscall.ESRCH) {
+		if err == nil || errors.Is(err, syscall.ESRCH) {
 			if family != nil {
 				return family.Signal(sig)
 			}
 			return nil
 		}
 	}
-	err = process.Signal(sig)
+	err := process.Signal(sig)
 	if family != nil {
 		if familyErr := family.Signal(sig); err == nil {
 			err = familyErr
@@ -299,15 +447,16 @@ func (m *managedExec) signal(name string) error {
 }
 
 func (m *managedExec) resize(cols, rows int) error {
-	m.stdinMu.Lock()
-	defer m.stdinMu.Unlock()
-	if m.pty == nil {
+	m.processMu.Lock()
+	pty := m.pty
+	m.processMu.Unlock()
+	if pty == nil {
 		return fmt.Errorf("exec has no tty")
 	}
 	if cols <= 0 || rows <= 0 {
 		return fmt.Errorf("invalid tty size %dx%d", cols, rows)
 	}
-	return unix.IoctlSetWinsize(int(m.pty.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
+	return unix.IoctlSetWinsize(int(pty.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
 		Col: uint16(cols),
 		Row: uint16(rows),
 	})
@@ -368,18 +517,18 @@ func prepareExecRequest(cfg config, req execRequest) preparedExecRequest {
 }
 
 func startPreparedExec(cfg config, control io.Writer, active *guestagent.ActiveExecSet, req preparedExecRequest, waitReady func() error) {
-	// Use a kernel pipe for command input. An io.Pipe requires a guest Go
-	// goroutine to rendezvous with every write; immediately after snapshot
-	// restore that rendezvous could stall even though the child was already
-	// running. The kernel pipe also preserves natural backpressure without an
-	// arbitrary in-memory input limit.
+	// Use a kernel pipe fed by a bounded async stdin queue. An io.Pipe requires
+	// a guest Go goroutine to rendezvous with every write; immediately after
+	// snapshot restore that rendezvous could stall even though the child was
+	// already running. The bounded queue avoids stalling the control loop on a
+	// full 64 KiB pipe while still bounding PID 1 heap growth under backpressure.
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		writeExecStderr(cfg, control, req.ID, "ccx3-init: open command stdin: "+err.Error()+"\n")
 		reporterForConfig(cfg, control, req.ID, time.Now()).Exit(126)
 		return
 	}
-	managed := &managedExec{stdin: stdinW, start: time.Now()}
+	managed := newAsyncManagedExec(stdinW)
 	closeStdin := active.Add(req.ID, managed)
 	// The input sink is fully usable once it is registered: the kernel pipe can
 	// queue data before the command worker runs. Advertise that state without a
@@ -387,27 +536,24 @@ func startPreparedExec(cfg config, control io.Writer, active *guestagent.ActiveE
 	writeExecTiming(control, req.ID, "input_ready", managed.start)
 	go func() {
 		runManagedExec(cfg, control, req.ID, req.Command, req.Env, req.RootDir, req.WorkDir, req.User, stdinR, managed, req.TTY, req.ControlFD, req.Cols, req.Rows, waitReady, func() {
-			_ = managed.closeStdin()
+			_ = managed.forceCloseStdin()
 			active.Delete(req.ID)
 		})
 	}()
-	if closeStdin {
-		if err := managed.closeStdin(); err != nil {
-			writeKernel("ccx3-init: close pending stdin: " + err.Error())
-		}
-	}
-	if len(req.Stdin) == 0 {
-		return
-	}
-	initialStdin := append([]byte(nil), req.Stdin...)
-	go func(id string, managed *managedExec) {
-		if err := managed.writeStdin(initialStdin); err != nil {
+	if len(req.Stdin) > 0 {
+		if err := managed.writeStdin(req.Stdin); err != nil {
 			writeKernel("ccx3-init: write initial stdin: " + err.Error())
 		}
 		if err := managed.closeStdin(); err != nil {
 			writeKernel("ccx3-init: close initial stdin: " + err.Error())
 		}
-	}(req.ID, managed)
+		return
+	}
+	if closeStdin {
+		if err := managed.closeStdin(); err != nil {
+			writeKernel("ccx3-init: close pending stdin: " + err.Error())
+		}
+	}
 }
 
 func runPreparedExecInline(cfg config, control io.Writer, req preparedExecRequest, waitReady func() error) {
@@ -477,13 +623,6 @@ func (g *systemdCommandGate) WaitForCommand(argv []string) func() error {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == captureRelayMode {
-		if err := capturerelay.Run(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "ccx3-init: capture relay:", err)
-			os.Exit(1)
-		}
-		return
-	}
 	if len(os.Args) > 1 && os.Args[1] == stage2Mode {
 		if err := runStage2(); err != nil {
 			writeKernel("ccx3-init: stage2: " + err.Error())
@@ -2406,6 +2545,10 @@ func handleInitControlRequest(cfg config, control io.Writer, active *guestagent.
 			writeKernel("ccx3-init: close stdin: " + result.Err.Error())
 		}
 	case "signal":
+		if req.ControlID != "" && active.ControlAcknowledged(req.ID, req.ControlID) {
+			writeProtocolLineTo(control, protocol.ControlAckPrefix+req.ControlID)
+			return true
+		}
 		result := guestagent.HandleActiveControl(active, guestagent.ActiveControlRequest{
 			Kind:   req.Kind,
 			ID:     req.ID,
@@ -2417,6 +2560,11 @@ func handleInitControlRequest(cfg config, control io.Writer, active *guestagent.
 		}
 		if result.Err != nil {
 			writeKernel("ccx3-init: signal " + req.Signal + ": " + result.Err.Error())
+			return true
+		}
+		if req.ControlID != "" {
+			active.AcknowledgeControl(req.ID, req.ControlID)
+			writeProtocolLineTo(control, protocol.ControlAckPrefix+req.ControlID)
 		}
 	case "resize":
 		result := guestagent.HandleActiveControl(active, guestagent.ActiveControlRequest{
@@ -3327,7 +3475,7 @@ func runManagedExec(cfg config, control io.Writer, id string, argv []string, env
 	startErr := startManagedExecProcess(cmd, &controlW)
 	if startErr != nil {
 		preparedFamily.Abort()
-		_ = managed.closeStdin()
+		_ = managed.forceCloseStdin()
 		closeManagedExecStdinPipe(stdin, stdinW, stdinDone)
 		if ptySlave != nil {
 			_ = ptySlave.Close()
@@ -3365,15 +3513,15 @@ func runManagedExec(cfg config, control io.Writer, id string, argv []string, env
 	reporter.Timing(managedExecTimingWaitBegin)
 	waitResult := waitManagedExecProcess(cmd, execStart)
 	terminateManagedExecProcessGroup(cmd.Process.Pid)
-	managed.stdinMu.Lock()
+	managed.processMu.Lock()
 	family := managed.family
-	managed.stdinMu.Unlock()
+	managed.processMu.Unlock()
 	if family != nil {
 		family.Terminate()
 	}
 	reporter.Timing(managedExecTimingWaitDone)
 	if tty {
-		_ = managed.closeStdin()
+		_ = managed.forceCloseStdin()
 	}
 	if !tty {
 		closeManagedExecStdinPipe(stdin, stdinW, stdinDone)
