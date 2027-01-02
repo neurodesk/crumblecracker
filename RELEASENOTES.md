@@ -1,7 +1,9 @@
 # CrumbleCracker v0.11.3
 
 Patch release following `v0.11.2` that fixes host storage visibility in
-headless NeurodeskAppX sessions.
+headless NeurodeskAppX sessions, cuts desktop binary sizes by ~7.8–7.9 MiB on
+Linux and Windows (~4.05 MiB on macOS `.zip`), and fixes guest-init signal
+handling.
 
 ## Changes since v0.11.2
 
@@ -15,6 +17,23 @@ headless NeurodeskAppX sessions.
     move any files you want to keep into your host storage folder and remove
     the old in-VM `~/neurodesktop-storage` directory so the next launch links
     it automatically.
+- **Smaller embedded Linux guest-init (~7.8–7.9 MiB smaller binaries):**
+  Desktop builds now embed only the host architecture's Linux guest-init, built
+  reproducibly (`-buildvcs=false -trimpath -ldflags="-s -w"`), gzip-compressed,
+  decompressed on first use and cached, and validated as a 64-bit static ELF
+  matching the target architecture. Compared to `v0.11.2`, release sizes
+  dropped by 7.77–7.93 MiB on Linux/Windows and 4.05 MiB on macOS `.zip`.
+- **Guest-init signal and stdin handling fixes:** `internal/core/cmd/init` now
+  acknowledges managed control signals (`__CCX3_ACK__`) with `ControlID`
+  deduplication and queues signals that arrive before a process starts,
+  delivering them in order (non-process `fs_extract` entries still reject
+  signals). Process and stdin locking are now separate, and command stdin goes
+  through a 4 MiB bounded async queue, so a full 64 KiB pipe no longer stalls
+  signals or the control loop. Once that queue is also full, stdin backpressure
+  still applies to the control loop.
+- **Dead guest-agent cleanup:** Removed unreachable pre-split `capturerelay`
+  and BSD guest-agent loop code while keeping Linux cgroup process-family
+  containment tested directly under root in CI.
 
 ## Downloads and upgrading
 
