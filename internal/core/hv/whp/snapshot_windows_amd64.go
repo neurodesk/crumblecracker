@@ -250,12 +250,12 @@ func StartManagedSessionFromSnapshot(ctx context.Context, snapshotPath string, m
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	doneCh := make(chan error, 1)
+	done := newSessionDone()
 	go func() {
 		err := runManagedExecVM(runCtx, vm, platform, serialOut)
 		platform.Close()
 		vm.Close()
-		doneCh <- err
+		done.finish(err)
 	}()
 
 	var control virtio.VsockConn
@@ -270,7 +270,8 @@ func StartManagedSessionFromSnapshot(ctx context.Context, snapshotPath string, m
 		return nil, transcriptError(err, serialOut.String(), controlTranscript.String())
 	case conn := <-connCh:
 		control = conn
-	case err := <-doneCh:
+	case <-done.done():
+		err := done.result()
 		cancel()
 		_ = listener.Close()
 		vsock.Close()
@@ -326,7 +327,7 @@ func StartManagedSessionFromSnapshot(ctx context.Context, snapshotPath string, m
 
 	return &ManagedSession{
 		cancel:     cancel,
-		doneCh:     doneCh,
+		done:       done,
 		control:    control,
 		listener:   listener,
 		vsock:      vsock,

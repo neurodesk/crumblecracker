@@ -16,20 +16,36 @@ const (
 )
 
 func installBootACPI(memory []byte, cpus int) error {
+	return installBootACPIWithOptions(memory, cpus, true)
+}
+
+func installBootACPIWithOptions(memory []byte, cpus int, includePoweroff bool) error {
 	if len(memory) < whpACPITableAddress+0x10000 {
 		return fmt.Errorf("guest memory too small for ACPI tables")
 	}
 	writer := acpiTableWriter{base: whpACPITableAddress}
-	madt := writer.append("APIC", 1, "CCWHPAPC", buildBootMADT(cpus))
+	var entries []uint64
+	if includePoweroff {
+		facs := writer.appendRaw(buildBootFACS())
+		dsdt := writer.append("DSDT", 2, "CCWHPDSD", buildBootDSDT())
+		fadt := writer.append("FACP", 6, "CCWHPFAD", buildBootFADT(facs, dsdt))
+		entries = append(entries, fadt)
+	}
+	madt := writer.append("APIC", 3, "CCWHPAPC", buildBootMADT(cpus))
 	hpet := writer.append("HPET", 1, "CCWHPHPT", buildBootHPET())
-	xsdt := writer.append("XSDT", 1, "CCWHPXSD", buildBootXSDT([]uint64{madt, hpet}))
+	entries = append(entries, madt, hpet)
+	xsdt := writer.append("XSDT", 1, "CCWHPXSD", buildBootXSDT(entries))
 	copy(memory[whpACPITableAddress:], writer.data)
 	copy(memory[whpACPIRSDPAddress:], buildBootRSDP(xsdt))
 	return nil
 }
 
 func installBootACPIForZeroPage(memory []byte, zeroPageGPA uint64, cpus int) error {
-	if err := installBootACPI(memory, cpus); err != nil {
+	return installBootACPIForZeroPageWithOptions(memory, zeroPageGPA, cpus, true)
+}
+
+func installBootACPIForZeroPageWithOptions(memory []byte, zeroPageGPA uint64, cpus int, includePoweroff bool) error {
+	if err := installBootACPIWithOptions(memory, cpus, includePoweroff); err != nil {
 		return err
 	}
 	rsdpOff := zeroPageGPA + whpZeroPageRSDPAddr
@@ -53,6 +69,54 @@ func (w *acpiTableWriter) append(signature string, revision byte, tableID string
 		w.data = append(w.data, 0)
 	}
 	return addr
+}
+
+func (w *acpiTableWriter) appendRaw(table []byte) uint64 {
+	addr := w.base + uint64(len(w.data))
+	w.data = append(w.data, table...)
+	for len(w.data)%16 != 0 {
+		w.data = append(w.data, 0)
+	}
+	return addr
+}
+
+func buildBootDSDT() []byte {
+	// Name (_S5, Package (0x04) { 0x05, 0x05, Zero, Zero }). Linux uses
+	// this object to translate poweroff into an S5 write to PM1_CONTROL.
+	return []byte{
+		0x08, '_', 'S', '5', '_',
+		0x12, 0x08, 0x04,
+		0x0a, 0x05, 0x0a, 0x05, 0x00, 0x00,
+	}
+}
+
+func buildBootFACS() []byte {
+	facs := make([]byte, 64)
+	copy(facs[0:4], "FACS")
+	binary.LittleEndian.PutUint32(facs[4:], uint32(len(facs)))
+	binary.LittleEndian.PutUint32(facs[8:], 1)
+	return facs
+}
+
+func buildBootFADT(facs, dsdt uint64) []byte {
+	const (
+		fadtBodyLength = 276 - 36
+		sciIRQ         = 9
+		fadtFlagWBINVD = 1 << 0
+	)
+	body := make([]byte, fadtBodyLength)
+	binary.LittleEndian.PutUint32(body[0:], uint32(facs))
+	binary.LittleEndian.PutUint32(body[4:], uint32(dsdt))
+	body[9] = 0 // Unspecified preferred PM profile.
+	binary.LittleEndian.PutUint16(body[10:], sciIRQ)
+	binary.LittleEndian.PutUint32(body[20:], acpiPM1EventPort)
+	binary.LittleEndian.PutUint32(body[28:], acpiPM1ControlPort)
+	body[52] = 4
+	body[53] = 2
+	binary.LittleEndian.PutUint32(body[76:], fadtFlagWBINVD)
+	binary.LittleEndian.PutUint64(body[96:], facs)
+	binary.LittleEndian.PutUint64(body[104:], dsdt)
+	return body
 }
 
 func buildACPITable(signature string, revision byte, tableID string, body []byte) []byte {

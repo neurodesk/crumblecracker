@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/tinyrange/crumblecracker/internal/core/amd64vm"
@@ -577,15 +578,28 @@ func (v *VM) runVCPUWithContext(index uint32, ctx *runVPExitContext) (Exit, erro
 
 func (v *VM) runWithCancel(ctx context.Context, raw *runVPExitContext) (Exit, error) {
 	done := make(chan struct{})
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
-			_ = cancelRunVirtualProcessor(v.part, 0)
 		case <-done:
+			return
+		}
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			_ = cancelRunVirtualProcessor(v.part, 0)
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 	exit, err := v.runWithContext(raw)
 	close(done)
+	<-cancelDone
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Exit{}, ctxErr

@@ -117,6 +117,11 @@ Example Start VM body (substitute your prepared image ID and host paths):
 }
 ```
 
+On Windows, `/v1/info` reports `"home_mode":"ephemeral"` as the default because
+persistent home directories are not yet supported there; omit `home` or pass
+`"home":{"mode":"ephemeral"}` (requesting `"mode":"persistent"` or a `home.id`
+returns HTTP 422 `unsupported_configuration`).
+
 Values in `env` are strings, including booleans and dates. They reach guest
 startup services through transient systemd environment overrides, and are passed
 as structured values without shell interpolation. `CCX3_` and `VMSH_` prefixes

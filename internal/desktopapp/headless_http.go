@@ -359,7 +359,7 @@ func (s *headlessServer) read(w http.ResponseWriter, r *http.Request, route stri
 		if s.closing {
 			state = "shutting_down"
 		}
-		headlessJSON(w, 200, map[string]any{"protocol": "ndappx", "api_version": 1, "version": headlessBuildVersion(), "state": state, "platform": map[string]string{"os": runtime.GOOS, "arch": runtime.GOARCH}, "capabilities": map[string]any{"max_active_vms": 1, "native_glass": true, "glass_stream": s.glassStreamSupported(), "glass_focus": glassWindowFocusSupported, "gpu_acceleration": headlessGPUSupported(), "jupyter_first": true, "docker_archive": true}, "defaults": map[string]any{"image": s.config.DefaultImage, "memory_mib": s.defaults.Memory, "cpus": s.defaults.CPUs, "user": s.defaults.User, "home_mode": "persistent", "storage_path": s.defaults.Storage.HostPath}})
+		headlessJSON(w, 200, map[string]any{"protocol": "ndappx", "api_version": 1, "version": headlessBuildVersion(), "state": state, "platform": map[string]string{"os": runtime.GOOS, "arch": runtime.GOARCH}, "capabilities": map[string]any{"max_active_vms": 1, "native_glass": true, "glass_stream": s.glassStreamSupported(), "glass_focus": glassWindowFocusSupported, "gpu_acceleration": headlessGPUSupported(), "jupyter_first": true, "docker_archive": true}, "defaults": map[string]any{"image": s.config.DefaultImage, "memory_mib": s.defaults.Memory, "cpus": s.defaults.CPUs, "user": s.defaults.User, "home_mode": s.defaults.Home.Mode, "storage_path": s.defaults.Storage.HostPath}})
 	case "operation":
 		id := strings.TrimPrefix(r.URL.Path, "/v1/operations/")
 		op := s.operations[id]
@@ -508,6 +508,10 @@ func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route st
 		// Defaults are applied before decoding. Keep track of explicit overrides
 		// so that only an omitted GPU choice permits a software fallback.
 		var supplied struct {
+			Home struct {
+				Mode *string `json:"mode"`
+				ID   *string `json:"id"`
+			} `json:"home"`
 			Display struct {
 				GPU *bool `json:"gpu_acceleration"`
 			} `json:"display"`
@@ -519,6 +523,9 @@ func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route st
 			} `json:"cvmfs"`
 		}
 		_ = json.Unmarshal(body, &supplied)
+		if supplied.Home.Mode == nil && supplied.Home.ID != nil && *supplied.Home.ID != "" {
+			req.Home.Mode = "persistent"
+		}
 		if supplied.Storage != nil && supplied.Storage.HostPath == nil {
 			fail(headlessFailure("invalid_request", "storage.host_path is required"))
 			return

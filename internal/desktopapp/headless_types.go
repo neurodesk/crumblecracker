@@ -168,9 +168,17 @@ var headlessName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 var headlessEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var headlessUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+var headlessPersistentHomeSupported = func() bool {
+	return runtime.GOOS != "windows"
+}
+
 func headlessDefaults(config Config, storage string) headlessVMRequest {
+	homeMode := "persistent"
+	if config.DefaultEphemeralHome || !headlessPersistentHomeSupported() {
+		homeMode = "ephemeral"
+	}
 	return headlessVMRequest{Name: config.DefaultVMName, Memory: config.DefaultMemoryMB, CPUs: config.DefaultCPUs, User: config.DefaultUser,
-		Home: headlessHome{Mode: "persistent"}, Storage: headlessStorage{HostPath: storage, Create: true}, Shares: []headlessShare{}, Network: headlessNetwork{true, true},
+		Home: headlessHome{Mode: homeMode}, Storage: headlessStorage{HostPath: storage, Create: true}, Shares: []headlessShare{}, Network: headlessNetwork{true, true},
 		Display: headlessDisplay{1440, 900, false}, CVMFS: headlessCVMFS{Enabled: config.CVMFSHostMount != nil}, BootTimeout: 600, Env: map[string]string{}}
 }
 func (r *headlessVMRequest) validate(config Config) error {
@@ -199,6 +207,11 @@ func (r *headlessVMRequest) validate(config Config) error {
 	}
 	if r.Home.Mode != "persistent" && r.Home.Mode != "ephemeral" {
 		return invalid("home.mode")
+	}
+	if r.Home.Mode == "persistent" && !headlessPersistentHomeSupported() {
+		e := headlessFailure("unsupported_configuration", "Persistent home directories are not yet supported on "+runtime.GOOS+"/"+runtime.GOARCH)
+		e.Details["field"] = "home.mode"
+		return e
 	}
 	if r.Home.Mode == "ephemeral" && r.Home.ID != "" {
 		return invalid("home.id")

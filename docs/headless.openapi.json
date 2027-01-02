@@ -648,7 +648,8 @@
               },
               "home_mode": {
                 "enum": [
-                  "persistent"
+                  "persistent",
+                  "ephemeral"
                 ],
                 "type": "string"
               },

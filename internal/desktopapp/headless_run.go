@@ -174,6 +174,10 @@ func openHeadlessDisplay(request headlessNativeRequest) error {
 			viewer.guestCursor.Close()
 			win.Close()
 		}
+		fmt.Fprintf(os.Stderr, "NeurodeskAppX: opening Glass: %v\n", err)
+		if errors.Is(err, errDisplayOpenGLUnsupported) {
+			return headlessFailure("display_unavailable", "Native Glass requires OpenGL 3.2 or newer in this graphical session")
+		}
 		return err
 	}
 	defer viewer.close()

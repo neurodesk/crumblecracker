@@ -343,6 +343,11 @@ func (d *headlessRuntimeDriver) Start(ctx context.Context, id string, req headle
 	if err != nil {
 		return err
 	}
+	if len(homes) != 0 && !headlessPersistentHomeSupported() {
+		e := headlessFailure("unsupported_configuration", "Persistent home directories are not yet supported on "+runtime.GOOS+"/"+runtime.GOARCH)
+		e.Details["field"] = "home.mode"
+		return e
+	}
 	log := d.config.log
 	log.event("storage_prepared", "vm_id", id, "shares", len(shares), "persistent_mounts", len(homes))
 	opts := appruntime.Options{CacheDir: d.cache}

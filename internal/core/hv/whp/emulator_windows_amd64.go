@@ -145,11 +145,11 @@ func (v *VM) emulateVCPUIO(vpIndex uint32, exit *runVPExitContext) error {
 	fmt.Fprintf(io.Discard, "%p", status)
 	err := tryIOEmulation(v.emulators[vpIndex], unsafe.Pointer(emu), &exit.VpContext, exit.ioPortAccess(), status)
 	runtime.KeepAlive(emu)
-	if err != nil {
-		return err
-	}
 	if emu.err != nil {
 		return emu.err
+	}
+	if err != nil {
+		return err
 	}
 	if !status.ok() {
 		return fmt.Errorf("WHvEmulatorTryIoEmulation status=%#x", uint32(*status))
@@ -174,11 +174,11 @@ func (v *VM) emulateVCPUMMIO(vpIndex uint32, exit *runVPExitContext) error {
 	fmt.Fprintf(io.Discard, "%p", status)
 	err := tryMMIOEmulation(v.emulators[vpIndex], unsafe.Pointer(emu), &exit.VpContext, exit.memoryAccess(), status)
 	runtime.KeepAlive(emu)
-	if err != nil {
-		return err
-	}
 	if emu.err != nil {
 		return emu.err
+	}
+	if err != nil {
+		return err
 	}
 	if !status.ok() {
 		return fmt.Errorf("WHvEmulatorTryMmioEmulation status=%#x", uint32(*status))

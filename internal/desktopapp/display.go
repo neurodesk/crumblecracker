@@ -347,7 +347,12 @@ func openDisplayWindow(
 	}
 	viewer.setStartupProgress(initialStartupProgress())
 	if err := viewer.init(); err != nil {
-		win.Close()
+		if viewer.gl != nil {
+			viewer.close()
+		} else {
+			viewer.guestCursor.Close()
+			win.Close()
+		}
 		return err
 	}
 	defer viewer.close()
@@ -495,6 +500,9 @@ func (v *displayViewer) init() error {
 	var err error
 	v.gl, err = v.window.GL()
 	if err != nil {
+		return fmt.Errorf("initialize graphics: %w", err)
+	}
+	if err := checkDisplayOpenGLSupport(v.gl); err != nil {
 		return fmt.Errorf("initialize graphics: %w", err)
 	}
 	v.synchronization, _ = v.gl.(gl.Synchronization)
