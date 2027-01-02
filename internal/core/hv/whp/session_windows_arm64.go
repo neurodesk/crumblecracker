@@ -122,7 +122,7 @@ func StartManagedSessionWithNetOptions(ctx context.Context, kernel []byte, initr
 	runCtx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan error, 1)
 	go func() {
-		err := runManagedExecVM(runCtx, vm, uart, fsdevs, vsock, rng, netdev, serialOut, snapshot, newWHPPCSampler("linux", kernel))
+		err := runManagedExecVM(runCtx, vm, uart, fsdevs, vsock, rng, netdev, serialOut, snapshot)
 		if trace {
 			_, _ = fmt.Fprintf(os.Stderr, "whp-arm64 linux +%s: run loop stopped err=%v\n", time.Since(startTime).Round(time.Millisecond), err)
 		}

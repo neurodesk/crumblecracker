@@ -324,7 +324,7 @@ func StartManagedSessionFromSnapshot(ctx context.Context, snapshotPath string, m
 	runCtx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan error, 1)
 	go func() {
-		err := runManagedExecVM(runCtx, vm, uart, fsdevs, vsock, rng, netdev, serialOut, newSnapshotResumeTrigger(), newWHPPCSampler("linux-restore", nil))
+		err := runManagedExecVM(runCtx, vm, uart, fsdevs, vsock, rng, netdev, serialOut, newSnapshotResumeTrigger())
 		if trace {
 			_, _ = fmt.Fprintf(os.Stderr, "whp-arm64 snapshot session +%s: run loop stopped err=%v\n", time.Since(startTime).Round(time.Millisecond), err)
 		}

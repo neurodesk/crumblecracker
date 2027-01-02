@@ -5,7 +5,6 @@ package whp
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -281,51 +280,18 @@ func handleBootMMIO(vm *VM, uart *serial.UART8250, fsdevs []*virtio.FS, vsock *v
 	return fmt.Errorf("unhandled mmio addr=%#x len=%d write=%v", mmio.Addr, mmio.Len, mmio.Write)
 }
 
-func runManagedExecVM(ctx context.Context, vm *VM, uart *serial.UART8250, fsdevs []*virtio.FS, vsock *virtio.Vsock, rng *virtio.RNG, netdev *virtio.Net, serialOut fmt.Stringer, snapshot *snapshotTrigger, sampler *whpPCSampler) error {
-	if sampler != nil {
-		defer sampler.dump("final")
-	}
+func runManagedExecVM(ctx context.Context, vm *VM, uart *serial.UART8250, fsdevs []*virtio.FS, vsock *virtio.Vsock, rng *virtio.RNG, netdev *virtio.Net, serialOut fmt.Stringer, snapshot *snapshotTrigger) error {
 	trace := os.Getenv("CC_WHP_ARM64_TIMING") != "" || os.Getenv("CC_WHP_BSD_TIMING") != ""
 	traceStart := time.Now()
 	nextTrace := traceStart.Add(5 * time.Second)
-	var nextSample time.Time
-	if sampler != nil {
-		nextSample = traceStart.Add(sampler.interval)
-	}
 	var exits, mmioExits, canceledExits uint64
 	var stats arm64RunStats
 	for step := 0; ; step++ {
 		var exit Exit
-		runCtx := ctx
-		var cancel context.CancelFunc
-		if sampler != nil {
-			timeout := time.Until(nextSample)
-			if timeout <= 0 {
-				timeout = time.Nanosecond
-			}
-			runCtx, cancel = context.WithTimeout(ctx, timeout)
-		}
-		err := vm.RunInterruptible(runCtx, &exit)
+		err := vm.RunInterruptible(ctx, &exit)
 		now := time.Now()
-		if cancel != nil {
-			cancel()
-		}
 		if err != nil {
-			if sampler != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				sampler.recordCurrentPC(vm, now)
-				nextSample = sampler.nextAfter(nextSample, now)
-				continue
-			}
 			return fmt.Errorf("run step %d: %w", step, err)
-		}
-		if sampler != nil && !now.Before(nextSample) {
-			lr, _ := vm.getRegister(registerX(30))
-			if exit.PC != 0 {
-				sampler.record(exit.PC, lr, now)
-			} else {
-				sampler.recordCurrentPC(vm, now)
-			}
-			nextSample = sampler.nextAfter(nextSample, now)
 		}
 		exits++
 		switch exit.Reason {
