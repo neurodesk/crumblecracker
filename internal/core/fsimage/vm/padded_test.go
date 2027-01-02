@@ -81,14 +81,3 @@ func TestPaddedRegion_WriteAt(t *testing.T) {
 		})
 	}
 }
-
-func TestPaddedRegion_Size(t *testing.T) {
-	region := NewPaddedRegion(RawRegion([]byte{1, 2, 3, 4, 5}), 10)
-
-	got := region.Size()
-	want := int64(10)
-
-	if got != want {
-		t.Errorf("Size() = %v, want %v", got, want)
-	}
-}

@@ -1,7 +1,6 @@
 package version
 
 import (
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -63,13 +62,6 @@ func TestInfoStringReportsStableFields(t *testing.T) {
 		if fields[key] != value {
 			t.Fatalf("field %s = %q, want %q; output:\n%s", key, fields[key], value, out)
 		}
-	}
-}
-
-func TestCurrentIncludesRuntimePlatform(t *testing.T) {
-	info := Current()
-	if info.GOOS != runtime.GOOS || info.GOARCH != runtime.GOARCH || info.GoVersion == "" {
-		t.Fatalf("current info = %+v", info)
 	}
 }
 

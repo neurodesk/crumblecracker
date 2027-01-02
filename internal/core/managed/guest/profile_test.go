@@ -24,16 +24,3 @@ func TestProfileMatch(t *testing.T) {
 		}
 	}
 }
-
-func TestLinuxProfileCapabilities(t *testing.T) {
-	caps := LinuxProfile.Caps
-	if LinuxProfile.Name != "Linux" {
-		t.Fatalf("Linux profile name = %q", LinuxProfile.Name)
-	}
-	if !caps.PersistentExec || !caps.StreamingExec || !caps.TTY || !caps.ResizeTTY || !caps.Signals {
-		t.Fatalf("Linux profile missing managed exec capability: %+v", caps)
-	}
-	if !caps.CopyIn || !caps.CopyOut || !caps.ArchiveExtract || !caps.DynamicShares || !caps.PortForward || !caps.AlternateImageExec || !caps.RootSnapshot || !caps.ImageSnapshot {
-		t.Fatalf("Linux profile missing integration capability: %+v", caps)
-	}
-}

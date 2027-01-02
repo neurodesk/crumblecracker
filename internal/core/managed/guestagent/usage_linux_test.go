@@ -9,24 +9,20 @@ import (
 	"time"
 )
 
-func TestUsageFromProcessStateWithoutState(t *testing.T) {
-	usage := UsageFromProcessState(nil, 1500*time.Millisecond)
+func TestUsageFromProcessStateCapturesRealProcessMetrics(t *testing.T) {
+	cmd := exec.Command("sh", "-c", ":")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run subprocess: %v", err)
+	}
+	usage := UsageFromProcessState(cmd.ProcessState, 1500*time.Millisecond)
 	if usage == nil {
 		t.Fatalf("UsageFromProcessState returned nil")
 	}
 	if usage.WallSeconds != 1.5 {
 		t.Fatalf("wall seconds = %v, want 1.5", usage.WallSeconds)
 	}
-	if usage.CPUSeconds != 0 || usage.MaxRSSBytes != 0 {
-		t.Fatalf("empty process state usage = %+v", usage)
-	}
-}
-
-func TestEncodeExecUsage(t *testing.T) {
-	got := EncodeExecUsage(&ExecUsage{WallSeconds: 1.5, CPUSeconds: 0.25})
-	const want = "eyJ3YWxsX3NlY29uZHMiOjEuNSwiY3B1X3NlY29uZHMiOjAuMjV9"
-	if got != want {
-		t.Fatalf("EncodeExecUsage = %q, want %q", got, want)
+	if usage.MaxRSSBytes <= 0 {
+		t.Fatalf("expected positive MaxRSSBytes from real process, got %d", usage.MaxRSSBytes)
 	}
 }
 

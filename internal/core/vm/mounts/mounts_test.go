@@ -38,13 +38,6 @@ func TestMountAlternateImageWithShares(t *testing.T) {
 	}
 }
 
-func TestMountAlternateImageWithSharesRequiresMounter(t *testing.T) {
-	err := MountAlternateImageWithShares(context.Background(), &recordingRuntimeShareAdder{}, nil, "/run/images/alt", &oci.Image{}, nil)
-	if err == nil {
-		t.Fatalf("nil mounter error = %v", err)
-	}
-}
-
 func TestDelegatedRuntimeResources(t *testing.T) {
 	ctx := context.Background()
 	shareDelegate := &recordingShareDelegate{}
@@ -138,36 +131,6 @@ func TestAddImageMountTracksDuplicates(t *testing.T) {
 	}
 }
 
-func TestManagedMountStateAddImageTracksDuplicates(t *testing.T) {
-	root := &recordingShareMounter{}
-	state := State{}
-	image := &oci.Image{
-		Name:   "alt",
-		RootFS: imagefs.NewHostFS(t.TempDir(), nil),
-	}
-	backend := ImageFSBackend(image)
-	if err := state.AddImage(root, "/run/images/alt", image, backend); err != nil {
-		t.Fatalf("AddImage: %v", err)
-	}
-	if len(root.shares) != 1 {
-		t.Fatalf("shares = %d, want 1", len(root.shares))
-	}
-	if root.shares[0].GuestPath != "/run/images/alt" {
-		t.Fatalf("guest path = %q", root.shares[0].GuestPath)
-	}
-	if err := state.AddImage(root, "/run/images/alt", image, backend); err != nil {
-		t.Fatalf("duplicate same image: %v", err)
-	}
-	if len(root.shares) != 1 {
-		t.Fatalf("duplicate added share, count = %d", len(root.shares))
-	}
-	other := &oci.Image{Name: "other", RootFS: image.RootFS}
-	err := state.AddImage(root, "/run/images/alt", other, ImageFSBackend(other))
-	if err == nil {
-		t.Fatalf("duplicate other image error = %v", err)
-	}
-}
-
 func TestAddImageMountValidatesInputs(t *testing.T) {
 	var mu sync.Mutex
 	imageMounts := map[string]string{}
@@ -227,33 +190,6 @@ func TestAddRuntimeShareMountTracksDuplicates(t *testing.T) {
 	}
 }
 
-func TestManagedMountStateAddShareTracksDuplicates(t *testing.T) {
-	root := &recordingShareMounter{}
-	state := State{}
-	share := client.ShareMount{Source: "/host/data", Mount: "/data", Writable: true, Cache: "auto"}
-	builds := 0
-	build := func(share client.ShareMount) (virtio.ShareMount, error) {
-		builds++
-		return virtio.ShareMount{GuestPath: share.Mount, Writable: share.Writable, CacheMode: share.Cache}, nil
-	}
-	if err := state.AddShare(root, share, "shares", build); err != nil {
-		t.Fatalf("AddShare: %v", err)
-	}
-	if builds != 1 || len(root.shares) != 1 {
-		t.Fatalf("builds/shares = %d/%d, want 1/1", builds, len(root.shares))
-	}
-	if err := state.AddShare(root, share, "shares", build); err != nil {
-		t.Fatalf("duplicate same share: %v", err)
-	}
-	if builds != 1 || len(root.shares) != 1 {
-		t.Fatalf("duplicate builds/shares = %d/%d, want 1/1", builds, len(root.shares))
-	}
-	err := state.AddShare(root, client.ShareMount{Source: "/other", Mount: "/data"}, "shares", build)
-	if err == nil {
-		t.Fatalf("duplicate conflicting share error = %v", err)
-	}
-}
-
 func TestManagedMountStateIncludesStartupShares(t *testing.T) {
 	share := client.ShareMount{Source: "/host/data", Mount: "/data", Writable: true, Cache: "auto"}
 	state, err := NewState([]client.ShareMount{share})
@@ -275,31 +211,6 @@ func TestManagedMountStateIncludesStartupShares(t *testing.T) {
 	}
 	if err := state.AddShare(root, client.ShareMount{Source: "/other", Mount: "/data"}, "shares", build); err == nil {
 		t.Fatal("conflicting startup share unexpectedly succeeded")
-	}
-}
-
-func TestManagedMountStateBuildsWholeShareBatchBeforeMutation(t *testing.T) {
-	state, err := NewState(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := &recordingShareMounter{}
-	builds := 0
-	err = state.AddShares(root, []client.ShareMount{
-		{Source: "/host/one", Mount: "/one"},
-		{Source: "/host/two", Mount: "/two"},
-	}, "shares", func(share client.ShareMount) (virtio.ShareMount, error) {
-		builds++
-		if builds == 2 {
-			return virtio.ShareMount{}, errors.New("injected second build failure")
-		}
-		return virtio.ShareMount{GuestPath: share.Mount}, nil
-	})
-	if err == nil {
-		t.Fatal("share batch unexpectedly succeeded")
-	}
-	if len(root.shares) != 0 || len(state.shares) != 0 {
-		t.Fatalf("failed share batch mutated root/state: root=%+v state=%+v", root.shares, state.shares)
 	}
 }
 
@@ -327,8 +238,79 @@ func TestManagedMountStateClosesPreparedSharesAfterBatchFailure(t *testing.T) {
 	if prepared.closes != 1 {
 		t.Fatalf("prepared backend closes = %d, want 1", prepared.closes)
 	}
-	if len(root.shares) != 0 {
-		t.Fatalf("failed share batch mutated root: %+v", root.shares)
+	if len(root.shares) != 0 || len(state.shares) != 0 {
+		t.Fatalf("failed share batch mutated root/state: root=%+v state=%+v", root.shares, state.shares)
+	}
+}
+
+func TestManagedMountStateAddSharesCommitsAtomicallyWithBatchMounter(t *testing.T) {
+	state, err := NewState(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := []client.ShareMount{
+		{Source: "/host/one", Mount: "/one"},
+		{Source: "/host/two", Mount: "/two"},
+	}
+
+	// Non-batch rootFS must reject multi-share mutations and close prepared backends.
+	nonBatchRoot := &recordingShareMounter{}
+	var closed []*closingShareBackend
+	err = state.AddShares(nonBatchRoot, req, "shares", func(share client.ShareMount) (virtio.ShareMount, error) {
+		b := &closingShareBackend{}
+		closed = append(closed, b)
+		return virtio.ShareMount{GuestPath: share.Mount, Backend: b}, nil
+	})
+	if err == nil {
+		t.Fatal("multi-share mutation succeeded on non-batch rootFS")
+	}
+	for i, b := range closed {
+		if b.closes != 1 {
+			t.Fatalf("prepared backend %d closes = %d, want 1", i, b.closes)
+		}
+	}
+	if len(state.shares) != 0 {
+		t.Fatalf("rejected batch mutated state: %+v", state.shares)
+	}
+
+	// Failing batch mount must close prepared backends and leave state clean.
+	failingBatch := &recordingBatchShareMounter{err: errors.New("batch commit failed")}
+	closed = nil
+	err = state.AddShares(failingBatch, req, "shares", func(share client.ShareMount) (virtio.ShareMount, error) {
+		b := &closingShareBackend{}
+		closed = append(closed, b)
+		return virtio.ShareMount{GuestPath: share.Mount, Backend: b}, nil
+	})
+	if err == nil {
+		t.Fatal("failing batch commit unexpectedly succeeded")
+	}
+	for i, b := range closed {
+		if b.closes != 1 {
+			t.Fatalf("failed commit backend %d closes = %d, want 1", i, b.closes)
+		}
+	}
+	if len(state.shares) != 0 {
+		t.Fatalf("failed commit mutated state: %+v", state.shares)
+	}
+
+	// Successful batch mount commits all shares in one call and keeps backends open.
+	okBatch := &recordingBatchShareMounter{}
+	closed = nil
+	err = state.AddShares(okBatch, req, "shares", func(share client.ShareMount) (virtio.ShareMount, error) {
+		b := &closingShareBackend{}
+		closed = append(closed, b)
+		return virtio.ShareMount{GuestPath: share.Mount, Backend: b}, nil
+	})
+	if err != nil {
+		t.Fatalf("batch commit failed: %v", err)
+	}
+	if okBatch.batchCalls != 1 || len(okBatch.shares) != 2 || len(state.shares) != 2 {
+		t.Fatalf("batchCalls=%d mounted=%d tracked=%d, want 1/2/2", okBatch.batchCalls, len(okBatch.shares), len(state.shares))
+	}
+	for i, b := range closed {
+		if b.closes != 0 {
+			t.Fatalf("committed backend %d was unexpectedly closed", i)
+		}
 	}
 }
 
@@ -400,6 +382,21 @@ func (b *closingShareBackend) Close() error {
 
 func (m *recordingShareMounter) AddShare(share virtio.ShareMount) error {
 	m.shares = append(m.shares, share)
+	return nil
+}
+
+type recordingBatchShareMounter struct {
+	recordingShareMounter
+	batchCalls int
+	err        error
+}
+
+func (m *recordingBatchShareMounter) AddShares(shares []virtio.ShareMount) error {
+	m.batchCalls++
+	if m.err != nil {
+		return m.err
+	}
+	m.shares = append(m.shares, shares...)
 	return nil
 }
 

@@ -38,7 +38,7 @@ func TestRegionArrayReadAt(t *testing.T) {
 
 			b := make([]byte, tt.length)
 			n, err := regions.ReadAt(b, tt.offset)
-			if err != tt.err && err != nil && tt.err != nil && err.Error() != tt.err.Error() {
+			if (err != nil) != (tt.err != nil) || (err != nil && err.Error() != tt.err.Error()) {
 				t.Errorf("ReadAt(%d, %d): unexpected error: got %v, want %v", tt.offset, tt.length, err, tt.err)
 			}
 
@@ -83,7 +83,7 @@ func TestRegionArrayWriteAt(t *testing.T) {
 			}
 
 			n, err := regions.WriteAt([]byte(tt.data), tt.offset)
-			if err != tt.err && (err != nil && tt.err != nil && err.Error() != tt.err.Error()) {
+			if (err != nil) != (tt.err != nil) || (err != nil && err.Error() != tt.err.Error()) {
 				t.Errorf("WriteAt(`%s`, %d): unexpected error: got %v, want %v", tt.data, tt.offset, err, tt.err)
 			}
 			if err == nil && n != len(tt.data) {
@@ -99,24 +99,37 @@ func TestRegionArrayWriteAt(t *testing.T) {
 	}
 }
 
-func TestRegionArraySize(t *testing.T) {
-	mockData := [][]byte{
-		[]byte("Hello "),
-		[]byte("World"),
-		[]byte("!"),
+func TestRegionArrayCacheInvalidationOnAppendAndSet(t *testing.T) {
+	regions := NewRegionArray(RawRegion([]byte("aaaa")), RawRegion([]byte("bbbb")))
+
+	// Populate the cumulative-offset cache.
+	if got := regions.Size(); got != 8 {
+		t.Fatalf("initial Size() = %d, want 8", got)
 	}
 
-	totalSize := int64(0)
-	for _, d := range mockData {
-		totalSize += int64(len(d))
+	// Append must invalidate cached offsets so reads reach the new tail.
+	regions.Append(RawRegion([]byte("cccc")))
+	if got := regions.Size(); got != 12 {
+		t.Fatalf("Size() after Append = %d, want 12", got)
+	}
+	buf := make([]byte, 6)
+	if _, err := regions.ReadAt(buf, 6); err != nil {
+		t.Fatalf("ReadAt after Append: %v", err)
+	}
+	if string(buf) != "bbcccc" {
+		t.Fatalf("ReadAt after Append = %q, want %q", string(buf), "bbcccc")
 	}
 
-	regions := NewRegionArray[RawRegion]()
-	for _, d := range mockData {
-		regions.Append(RawRegion(d))
+	// Set with a different-sized region must shift subsequent cumulative offsets.
+	regions.Set(0, RawRegion([]byte("XX")))
+	if got := regions.Size(); got != 10 {
+		t.Fatalf("Size() after Set = %d, want 10", got)
 	}
-
-	if size := regions.Size(); size != totalSize {
-		t.Errorf("Size(): got %d, want %d", size, totalSize)
+	full := make([]byte, 10)
+	if _, err := regions.ReadAt(full, 0); err != nil {
+		t.Fatalf("ReadAt after Set: %v", err)
+	}
+	if string(full) != "XXbbbbcccc" {
+		t.Fatalf("ReadAt after Set = %q, want %q", string(full), "XXbbbbcccc")
 	}
 }

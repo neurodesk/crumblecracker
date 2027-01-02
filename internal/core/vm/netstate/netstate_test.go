@@ -1,37 +1,62 @@
 package netstate
 
 import (
+	"context"
 	"testing"
 
 	"github.com/tinyrange/crumblecracker/internal/protocol"
 )
 
-func TestManagedNetworkStateRequiresNetwork(t *testing.T) {
-	state := State{}
-	if err := state.AddPortForward(client.PortForward{}); err == nil {
-		t.Fatalf("AddPortForward nil error = %v", err)
+func TestManagedNetworkStatePortForwardRoutingAndFallback(t *testing.T) {
+	forward := client.PortForward{HostPort: 8080, GuestPort: 80}
+
+	rt := &recordingRuntime{addr: "10.42.0.2"}
+	fb := &recordingFallback{}
+	if err := (State{Runtime: rt}).AddPortForwardWithFallback(context.Background(), forward, fb); err != nil {
+		t.Fatalf("AddPortForwardWithFallback with runtime: %v", err)
 	}
-	if err := state.AllowServiceProxyPort(8080); err == nil {
-		t.Fatalf("AllowServiceProxyPort nil error = %v", err)
+	if len(rt.forwards) != 1 || rt.forwards[0] != forward || len(fb.forwards) != 0 {
+		t.Fatalf("runtime/fallback forwards = %+v / %+v, want runtime only", rt.forwards, fb.forwards)
 	}
-	if got := state.IPv4(); got != "" {
-		t.Fatalf("nil network IPv4 = %q, want empty", got)
+
+	if err := (State{}).AddPortForwardWithFallback(context.Background(), forward, fb); err != nil {
+		t.Fatalf("AddPortForwardWithFallback without runtime: %v", err)
+	}
+	if len(fb.forwards) != 1 || fb.forwards[0] != forward {
+		t.Fatalf("fallback forwards = %+v, want %+v", fb.forwards, forward)
+	}
+
+	if err := (State{}).AddPortForwardWithFallback(context.Background(), forward, nil); err == nil {
+		t.Fatal("AddPortForwardWithFallback succeeded with neither runtime nor fallback")
+	}
+
+	if got := (State{Runtime: rt, IPv4Addr: "   "}).IPv4(); got != "10.42.0.2" {
+		t.Fatalf("whitespace IPv4Addr = %q, want runtime fallback 10.42.0.2", got)
+	}
+	if got := (State{Runtime: rt, IPv4Addr: "10.42.0.99"}).IPv4(); got != "10.42.0.99" {
+		t.Fatalf("explicit IPv4Addr = %q, want 10.42.0.99", got)
 	}
 }
 
-func TestManagedNetworkStateIPv4(t *testing.T) {
-	if got := (State{IPv4Addr: "10.42.0.99"}).IPv4(); got != "10.42.0.99" {
-		t.Fatalf("explicit IPv4 = %q", got)
-	}
-	if got := (State{Runtime: fakeRuntime{}}).IPv4(); got != "10.42.0.2" {
-		t.Fatalf("runtime default IPv4 = %q", got)
-	}
+type recordingRuntime struct {
+	addr     string
+	forwards []client.PortForward
 }
 
-type fakeRuntime struct{}
+func (r *recordingRuntime) AddPortForward(f client.PortForward) error {
+	r.forwards = append(r.forwards, f)
+	return nil
+}
 
-func (fakeRuntime) AddPortForward(client.PortForward) error { return nil }
+func (*recordingRuntime) AllowServiceProxyPort(int) error { return nil }
 
-func (fakeRuntime) AllowServiceProxyPort(int) error { return nil }
+func (r *recordingRuntime) GuestAddress() string { return r.addr }
 
-func (fakeRuntime) GuestAddress() string { return "10.42.0.2" }
+type recordingFallback struct {
+	forwards []client.PortForward
+}
+
+func (f *recordingFallback) AddPortForward(_ context.Context, forward client.PortForward) error {
+	f.forwards = append(f.forwards, forward)
+	return nil
+}

@@ -204,13 +204,16 @@ func TestCheckControlRequestCapabilities(t *testing.T) {
 }
 
 func TestUnsupportedFeatureUsesCapabilitySignal(t *testing.T) {
-	err := UnsupportedFeature("TestOS", managedguest.Capabilities{RootSnapshot: true}, "root snapshots")
-	if err == nil {
-		t.Fatalf("advertised capability error = %v", err)
+	advertisedErr := UnsupportedFeature("TestOS", managedguest.Capabilities{RootSnapshot: true}, "root snapshots")
+	if advertisedErr == nil {
+		t.Fatalf("advertised capability error = %v", advertisedErr)
 	}
-	err = UnsupportedFeature("TestOS", managedguest.Capabilities{}, "root snapshots")
-	if err == nil {
-		t.Fatalf("unsupported capability error = %v", err)
+	unsupportedErr := UnsupportedFeature("TestOS", managedguest.Capabilities{}, "root snapshots")
+	if unsupportedErr == nil {
+		t.Fatalf("unsupported capability error = %v", unsupportedErr)
+	}
+	if advertisedErr.Error() == unsupportedErr.Error() {
+		t.Fatalf("advertised and unsupported capability produced identical errors: %q", advertisedErr.Error())
 	}
 }
 
