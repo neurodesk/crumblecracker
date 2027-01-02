@@ -9,9 +9,9 @@ require (
 	github.com/klauspost/compress v1.18.6
 	github.com/tinyrange/gowin v0.0.0-20260809233042-3f02e7d42a2d
 	github.com/ulikunitz/xz v0.5.15
-	golang.org/x/crypto v0.50.0
+	golang.org/x/crypto v0.52.0
 	golang.org/x/image v0.39.0
-	golang.org/x/sys v0.43.0
+	golang.org/x/sys v0.45.0
 )
 
 require (
